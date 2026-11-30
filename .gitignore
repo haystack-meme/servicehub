@@ -5,3 +5,7 @@ hub.key
 hub.pub
 config.json
 machines/
+test/integration/servicehub
+test/integration/servicehub-agent
+test/integration/hubpub
+test/integration/jar

@@ -122,6 +122,17 @@ UI edits the same file.
 - Per-service values override `defaults`; `env` and `properties` are merged.
 - Changes apply on the next start or restart.
 
+## Tests
+
+`test/integration/run.sh` starts a hub and three systemd nodes in Docker and
+runs ~40 end-to-end checks: auth and API keys, start/stop/restart/logs,
+quoting, env and properties, crash handling, refusing real unit files,
+parallel starts, node reboots and outages, and key pinning in both directions.
+
+```sh
+make && test/integration/run.sh     # needs Docker; cleans up after itself
+```
+
 ## Command reference
 
 ```

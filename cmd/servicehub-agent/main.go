@@ -220,7 +220,21 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	log.Printf("started %s: %q", unitOf(name), spec.Cmd)
-	st, _ = status(ctx, name)
+	// systemd-run succeeds as soon as the unit is queued; catch services that
+	// die right away (bad user, missing binary, crash on startup).
+	for i := 0; i < 5; i++ {
+		time.Sleep(250 * time.Millisecond)
+		st, _ = status(ctx, name)
+		if st != nil && (st.State == "failed" || st.Sub == "auto-restart" || st.State == "inactive") {
+			out, _, _ := run(ctx, "journalctl", "-u", unitOf(name), "-n", "5", "--no-pager", "-o", "cat")
+			msg := fmt.Sprintf("%s exited right after starting (%s)", unitOf(name), st.Result)
+			if t := strings.TrimSpace(out); t != "" {
+				msg += ":\n" + t
+			}
+			writeJSON(w, 200, proto.Result{Error: msg, Status: st})
+			return
+		}
+	}
 	writeJSON(w, 200, proto.Result{OK: true, Status: st})
 }
 

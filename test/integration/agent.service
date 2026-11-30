@@ -1,0 +1,12 @@
+[Unit]
+Description=Service Hub agent (test)
+ConditionPathExists=/etc/servicehub/hub.pub
+
+[Service]
+ExecStartPre=/bin/sh -c 'test -f /etc/servicehub/agent.key || servicehub-agent --keygen --key /etc/servicehub/agent.key'
+ExecStart=/usr/local/bin/servicehub-agent --serve --port 8701 --key /etc/servicehub/agent.key --hub-pubkey @/etc/servicehub/hub.pub
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

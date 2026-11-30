@@ -1,0 +1,134 @@
+#!/bin/bash
+# Service Hub integration test: a hub and three systemd nodes in Docker.
+#   make && test/integration/run.sh        (needs Docker; cleans up after itself)
+# KEEP=1 leaves the containers running for poking around.
+set -uo pipefail
+cd "$(dirname "$0")"
+P=shtest; NET=$P-net; HUBPORT=${HUBPORT:-18700}
+pass=0; fail=0
+ok()   { echo "  ok   $*"; pass=$((pass+1)); }
+bad()  { echo "  FAIL $*"; fail=$((fail+1)); }
+check(){ local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
+cleanup() { docker rm -f $P-hub $P-hub2 $P-node1 $P-node2 $P-node3 >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; rm -f servicehub servicehub-agent hubpub jar; }
+[ "${KEEP:-}" ] || trap cleanup EXIT
+cleanup
+
+echo "== build"
+cp ../../bin/servicehub ../../bin/servicehub-agent . || { echo "run make first"; exit 1; }
+docker build -q -t $P-img . >/dev/null || exit 1
+docker network create $NET >/dev/null
+
+node() { docker run -d --name $P-$1 --hostname $1 --network $NET --privileged --cgroupns=private \
+  --tmpfs /run --tmpfs /run/lock $P-img >/dev/null; }
+for n in node1 node2 node3; do node $n; done
+docker run -d --name $P-hub --network $NET -p 127.0.0.1:$HUBPORT:8700 --entrypoint sleep $P-img infinity >/dev/null
+docker exec $P-hub sh -c 'mkdir -p /data && servicehub --keygen --key /data/hub.key' > hubpub 2>/dev/null
+for n in node1 node2 node3; do
+  for i in $(seq 30); do docker exec $P-$n systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 0.5; done
+  docker exec $P-$n sh -c "mkdir -p /etc/servicehub && echo $(cat hubpub) > /etc/servicehub/hub.pub && systemctl enable --now servicehub-agent 2>/dev/null"
+done
+sleep 1
+cfg='{"defaults":{"user":"demo"},"nodes":{'
+for n in node1 node2 node3; do
+  k=$(docker exec $P-$n servicehub-agent --pubkey --key /etc/servicehub/agent.key)
+  cfg+="\"$n\":{\"addr\":\"$n:8701\",\"pubkey\":\"$k\"},"
+done
+cfg="${cfg%,}},\"services\":{}}"
+echo "$cfg" | docker exec -i $P-hub sh -c 'cat > /data/config.json'
+docker exec -d $P-hub servicehub --serve --listen 0.0.0.0 --key /data/hub.key --config /data/config.json
+sleep 1
+
+H=http://127.0.0.1:$HUBPORT; AUTH=()
+api()  { curl -s "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
+code() { curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
+jq_()  { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+state(){ api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='$1'][0].get('status',{}).get('$2','')"; }
+put()  { api -X PUT $H/api/services/$1 -d "$2"; }
+act()  { api -X POST $H/api/services/$1/$2; }
+on()   { docker exec $P-$1 "${@:2}"; }
+
+echo "== nodes and auth"
+check "all 3 nodes online" test "$(api $H/api/state | jq_ "sum(n['online'] for n in d['nodes'])")" = 3
+check "open while no password" test "$(code $H/api/state)" = 200
+api -c jar -X POST $H/api/auth/password -d '{"new":"test-password"}' >/dev/null
+check "locked after password set" test "$(code $H/api/state)" = 401
+check "basic auth works" test "$(code -u x:test-password $H/api/state)" = 200
+KEY=$(curl -s -b jar -H 'content-type: application/json' -X POST $H/api/keys -d '{"name":"test"}' | jq_ "d['key']")
+AUTH=(-H "Authorization: Bearer $KEY")
+check "API key works" test "$(code $H/api/state)" = 200
+check "API key cannot manage keys" test "$(code $H/api/keys)" = 401
+
+echo "== service lifecycle"
+put web '{"node":"node1","cmd":"python3 -m http.server 8000 --directory /tmp","env":{"PYTHONUNBUFFERED":"1"},"properties":{"MemoryMax":"200M"}}' >/dev/null
+check "start" test "$(act web start | jq_ "d['ok']")" = True
+sleep 1
+check "state active" test "$(state web state)" = active
+check "unit named servicehub-web.service" test "$(state web unit)" = servicehub-web.service
+check "runs as demo user" test "$(on node1 systemctl show -P User servicehub-web)" = demo
+check "env applied" sh -c "docker exec $P-node1 cat /proc/\$(docker exec $P-node1 systemctl show -P MainPID servicehub-web)/environ | tr '\0' '\n' | grep -qx PYTHONUNBUFFERED=1"
+check "property MemoryMax applied" test "$(on node1 systemctl show -P MemoryMax servicehub-web)" = 209715200
+check "service reachable from another container" docker exec $P-node2 curl -sf -o /dev/null http://node1:8000/
+check "second start says already" test "$(act web start | jq_ "d.get('already')")" = True
+check "logs come back" sh -c "curl -s ${AUTH[*]@Q} '$H/api/services/web/logs?lines=20' | grep -q 'Started servicehub-web'"
+pid1=$(state web pid); act web restart >/dev/null; sleep 1
+check "restart gives new pid" test "$(state web pid)" != "$pid1" -a "$(state web state)" = active
+check "delete refused while running" test "$(code -X DELETE $H/api/services/web)" = 409
+check "stop" test "$(act web stop | jq_ "d['status']['state']")" = inactive
+check "unit gone after stop (transient)" test "$(on node1 systemctl show -P LoadState servicehub-web)" = not-found
+check "delete when stopped" test "$(code -X DELETE $H/api/services/web)" = 200
+
+echo "== commands and failures"
+put quote "{\"node\":\"node2\",\"cmd\":\"sh -c 'echo \\\"a & b\\\" \\\"\$HOME\\\"; sleep 60'\"}" >/dev/null
+act quote start >/dev/null; sleep 1
+check "quoting passes through exactly" sh -c "docker exec $P-node2 journalctl -u servicehub-quote -o cat | grep -qx 'a & b /home/demo'"
+act quote stop >/dev/null
+put crash '{"node":"node2","cmd":"sh -c \"echo boom; exit 3\"","properties":{"RestartSec":"1"}}' >/dev/null
+check "crash on startup reported" test "$(act crash start | jq_ "d['ok']")" = False
+sleep 3
+check "crashing service is restarted by systemd" test "$(state crash restarts)" -ge 2
+act crash stop >/dev/null
+check "invalid name rejected" test "$(code -X PUT $H/api/services/Bad_Name -d '{"node":"node1","cmd":"true"}')" = 400
+check "unknown node rejected" test "$(code -X PUT $H/api/services/x -d '{"node":"nope","cmd":"true"}')" = 400
+check "unterminated quote rejected" test "$(code -X PUT $H/api/services/x -d '{"node":"node1","cmd":"echo \"oops"}')" = 400
+put nouser '{"node":"node1","cmd":"true","user":"nosuchuser"}' >/dev/null
+r=$(act nouser start)
+check "bad user reported as error" test "$(echo "$r" | jq_ "d['ok']")" = False
+check "error includes the reason" sh -c "echo ${r@Q} | grep -q 217/USER"
+act nouser stop >/dev/null
+on node3 sh -c 'printf "[Service]\nExecStart=/bin/sleep 1000\n" > /etc/systemd/system/servicehub-real.service && systemctl daemon-reload'
+put real '{"node":"node3","cmd":"true"}' >/dev/null
+check "refuses unit that has a real unit file (start)" test "$(code -X POST $H/api/services/real/start)" = 409
+on node3 systemctl start servicehub-real
+check "refuses unit that has a real unit file (stop)" test "$(code -X POST $H/api/services/real/stop)" = 409
+check "real unit left running" test "$(on node3 systemctl is-active servicehub-real)" = active
+
+echo "== concurrency"
+put par '{"node":"node3","cmd":"sleep 300"}' >/dev/null
+for i in $(seq 10); do act par start >/dev/null & done; wait
+check "10 parallel starts -> exactly one process" test "$(on node3 pgrep -c -f 'sleep 300$')" = 1
+check "still active" test "$(state par state)" = active
+
+echo "== node outages"
+docker restart $P-node3 >/dev/null; sleep 4
+check "agent back after node reboot" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node3'][0]['online']")" = True
+check "service gone after node reboot" test "$(state par state)" = inactive
+on node2 systemctl stop servicehub-agent
+check "node shown offline when agent stopped" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node2'][0]['online']")" = False
+check "start on offline node fails cleanly" test "$(code -X POST $H/api/services/quote/start)" = 502
+on node2 systemctl start servicehub-agent; sleep 1
+check "node back online" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node2'][0]['online']")" = True
+
+echo "== trust"
+docker run -d --name $P-hub2 --network $NET --entrypoint sleep $P-img infinity >/dev/null
+docker exec $P-hub2 sh -c 'mkdir -p /data && servicehub --keygen --key /data/hub.key >/dev/null 2>&1'
+docker exec $P-hub cat /data/config.json | docker exec -i $P-hub2 sh -c 'cat > /data/config.json'
+docker exec -d $P-hub2 servicehub --serve --listen 127.0.0.1 --key /data/hub.key --config /data/config.json; sleep 1
+check "agents reject a hub with another key" test "$(docker exec $P-hub2 curl -s 127.0.0.1:8700/api/state | jq_ "sum(n['online'] for n in d['nodes'])")" = 0
+check "agent rejects client without cert" sh -c "! docker exec $P-node2 curl -skf https://node1:8701/v1/info"
+k1=$(on node1 servicehub-agent --pubkey --key /etc/servicehub/agent.key); k2=$(on node2 servicehub-agent --pubkey --key /etc/servicehub/agent.key)
+docker exec $P-hub sed -i "s|$k1|$k2|" /data/config.json
+check "hub rejects node with wrong key (impostor)" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node1'][0]['online']")" = False
+
+echo
+echo "passed $pass, failed $fail"
+[ $fail = 0 ]
