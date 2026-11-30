@@ -3,7 +3,7 @@
 # just runs the hub binary.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update -qq && apt-get install -y -qq systemd systemd-sysv python3 curl iproute2 >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq systemd systemd-sysv python3 curl iproute2 openssl >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m demo \
  && systemctl mask systemd-logind.service getty.target console-getty.service

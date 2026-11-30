@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/ed25519"
 	"embed"
 	"encoding/json"
@@ -38,6 +39,7 @@ type Node struct {
 type Service struct {
 	Node        string            `json:"node"`
 	Description string            `json:"description,omitempty"`
+	URL         string            `json:"url,omitempty"` // web UI of the service; ":port[/path]" = on its node
 	Cmd         string            `json:"cmd"`
 	Workdir     string            `json:"workdir,omitempty"`
 	User        string            `json:"user,omitempty"`
@@ -80,6 +82,9 @@ func main() {
 	keyPath := flag.String("key", "hub.key", "hub private key file")
 	cfgPath := flag.String("config", "config.json", "config file (nodes + services)")
 	authPath := flag.String("auth", "", "password file (default: auth.json next to --config)")
+	useTLS := flag.Bool("tls", false, "serve HTTPS (self-signed certificate unless --tls-cert/--tls-key)")
+	tlsCert := flag.String("tls-cert", "", "certificate file (PEM, with chain) for --tls")
+	tlsKey := flag.String("tls-key", "", "private key file (PEM) for --tls")
 	version := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -103,7 +108,7 @@ func main() {
 		if *authPath == "" {
 			*authPath = filepath.Join(filepath.Dir(*cfgPath), "auth.json")
 		}
-		runHub(*listen, *port, *keyPath, *cfgPath, *authPath)
+		runHub(*listen, *port, *keyPath, *cfgPath, *authPath, tlsOpts{*useTLS || *tlsCert != "", *tlsCert, *tlsKey})
 	default:
 		fmt.Fprintln(os.Stderr, "usage: servicehub --keygen | --pubkey | --serve [--port N] [--listen ADDR]  [--key FILE] [--config FILE]")
 		flag.PrintDefaults()
@@ -111,7 +116,12 @@ func main() {
 	}
 }
 
-func runHub(addr string, port int, keyPath, cfgPath, authPath string) {
+type tlsOpts struct {
+	on        bool
+	cert, key string
+}
+
+func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts) {
 	priv, err := keys.Load(keyPath)
 	if err != nil {
 		log.Fatalf("load key: %v (run --keygen first)", err)
@@ -146,8 +156,31 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string) {
 		log.Printf("no password set yet: the web UI is open until one is set there")
 	}
 	srv := &http.Server{Addr: net.JoinHostPort(addr, strconv.Itoa(port)), Handler: logReq(auth.middleware(mux)), ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("servicehub %s: http://%s  (config %s, hub key %s)", proto.Version, srv.Addr, cfgPath, keys.FormatPub(h.pub))
-	log.Fatal(srv.ListenAndServe())
+	if !to.on {
+		log.Printf("servicehub %s: http://%s  (config %s, hub key %s)", proto.Version, srv.Addr, cfgPath, keys.FormatPub(h.pub))
+		log.Fatal(srv.ListenAndServe())
+	}
+	var webCert tls.Certificate
+	if to.cert != "" {
+		if to.key == "" {
+			log.Fatal("--tls-cert needs --tls-key")
+		}
+		webCert, err = tls.LoadX509KeyPair(to.cert, to.key)
+	} else {
+		dir := filepath.Dir(cfgPath)
+		webCert, err = selfSigned(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+	}
+	if err != nil {
+		log.Fatalf("tls: %v", err)
+	}
+	srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{webCert}}
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("servicehub %s: https://%s  (config %s, hub key %s)", proto.Version, srv.Addr, cfgPath, keys.FormatPub(h.pub))
+	log.Printf("tls certificate SHA-256 fingerprint: %s", fingerprint(webCert))
+	log.Fatal(serveTLSWithRedirect(ln, srv))
 }
 
 // ---- config ----
@@ -183,6 +216,11 @@ func (h *Hub) save(c *Config) error {
 }
 
 func (h *Hub) validate(c *Config, name string, s Service) error {
+	if s.URL != "" {
+		if _, err := serviceLink(s.URL, "x"); err != nil {
+			return err
+		}
+	}
 	if !proto.NameRE.MatchString(name) {
 		return errors.New("name must be lowercase letters, digits and dashes")
 	}
@@ -262,9 +300,29 @@ type nodeView struct {
 	Info   *proto.Info `json:"info,omitempty"`
 }
 
+// serviceLink resolves a service's url; ":port[/path]" means on its node.
+func serviceLink(u, nodeAddr string) (string, error) {
+	if strings.HasPrefix(u, ":") {
+		port, path, _ := strings.Cut(u[1:], "/")
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("url %q: bad port", u)
+		}
+		host, _, err := net.SplitHostPort(nodeAddr)
+		if err != nil {
+			host = nodeAddr
+		}
+		return "http://" + net.JoinHostPort(host, port) + "/" + path, nil
+	}
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return "", fmt.Errorf("url must start with http://, https:// or :port")
+	}
+	return u, nil
+}
+
 type serviceView struct {
 	Name string `json:"name"`
 	Service
+	Link   string        `json:"link,omitempty"` // resolved URL
 	Status *proto.Status `json:"status,omitempty"`
 	Error  string        `json:"error,omitempty"`
 }
@@ -304,7 +362,11 @@ func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
 	}
 	svcs := make([]serviceView, 0, len(c.Services))
 	for name, s := range c.Services {
-		svcs = append(svcs, serviceView{Name: name, Service: s})
+		v := serviceView{Name: name, Service: s}
+		if s.URL != "" {
+			v.Link, _ = serviceLink(s.URL, c.Nodes[s.Node].Addr)
+		}
+		svcs = append(svcs, v)
 	}
 	sort.Slice(svcs, func(i, j int) bool { return svcs[i].Name < svcs[j].Name })
 	for i := range svcs {

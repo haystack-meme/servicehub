@@ -46,8 +46,14 @@ The password is stored as a PBKDF2-SHA256 hash in `auth.json` next to the
 config; changing it logs out every other session. Forgot it? Delete
 `auth.json` and restart the hub, then set a new one.
 
-The web UI is plain HTTP; put it behind a TLS reverse proxy if the network is
-not trusted. Anyone who can log into the UI can run arbitrary commands, as any
+**HTTPS.** With `--tls` (the deploy scripts' default) the hub serves HTTPS on
+its port and redirects plain `http://` there. Without `--tls-cert`/`--tls-key`
+it creates a self-signed certificate (`tls.crt`/`tls.key` next to the config,
+ECDSA P-256, 825 days, covering the host's names and IPs, renewed
+automatically). Browsers warn about it once; to avoid that, import `tls.crt`
+as a trusted certificate, or pass your own certificate. The hub logs the
+certificate's SHA-256 fingerprint at startup so you can compare it with what
+the browser shows. Anyone who can log into the UI can run arbitrary commands, as any
 user, on every node.
 
 ## Quick start
@@ -62,7 +68,7 @@ deploy/install-agent.sh node1 192.168.1.21
 deploy/install-agent.sh node2 192.168.1.22
 ```
 
-Open `http://hub-host:8700`, set a password (banner at the top), and add
+Open `https://hub-host:8700` (accept the self-signed certificate), set a password (banner at the top), and add
 services. The deploy scripts use `ssh`/`scp` with sudo on each host, are safe
 to re-run for upgrades, and keep existing keys, config and password.
 
@@ -73,6 +79,7 @@ Settings for the scripts go in `local.env` (gitignored):
 | `HUB` | – | ssh host running the hub (required) |
 | `HUB_DIR` | `/opt/servicehub` | hub binary, `hub.key`, `config.json` |
 | `HUB_PORT` / `HUB_LISTEN` | `8700` / `0.0.0.0` | web UI address |
+| `HUB_TLS` | `1` | `1` = HTTPS with a self-signed certificate, `0` = plain HTTP |
 | `AGENT_PORT` | `8701` | agent port |
 | `UNIT_PREFIX` | `servicehub-` | managed services become `<prefix><name>.service` |
 | `HUB_UNIT` / `AGENT_UNIT` | `servicehub` / `servicehub-agent` | names of the hub's and agents' own units |
@@ -105,6 +112,7 @@ UI edits the same file.
     "llama": {
       "node": "gpu-box",
       "description": "llama.cpp on :8080",
+      "url": ":8080",
       "cmd": "/opt/llama.cpp/bin/llama-server -m /models/model.gguf --port 8080",
       "workdir": "/home/alice",
       "user": "alice", "groups": "render video",
@@ -117,6 +125,8 @@ UI edits the same file.
 
 - `cmd` is split like a shell would (quotes and backslashes work) but runs
   directly, without a shell; use `sh -c '…'` for pipes or redirects.
+- `url` (optional) adds an "Open" link in the UI while the service runs:
+  `:8080` or `:8080/path` means that port on the service's node, or give a full `http(s)://` URL.
 - `user` is required, per service or in `defaults`. `workdir` defaults to that
   user's home. `properties` are passed to `systemd-run -p`.
 - Per-service values override `defaults`; `env` and `properties` are merged.
@@ -125,7 +135,7 @@ UI edits the same file.
 ## Tests
 
 `test/integration/run.sh` starts a hub and three systemd nodes in Docker and
-runs ~40 end-to-end checks: auth and API keys, start/stop/restart/logs,
+runs ~50 end-to-end checks: HTTPS and redirect, auth and API keys, start/stop/restart/logs,
 quoting, env and properties, crash handling, refusing real unit files,
 parallel starts, node reboots and outages, and key pinning in both directions.
 
@@ -142,6 +152,7 @@ servicehub-agent --serve   --hub-pubkey shk1:…|@file [--port 8701] [--listen 0
 
 servicehub --keygen | --pubkey [--key hub.key]
 servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config config.json] [--auth auth.json]
+           [--tls] [--tls-cert cert.pem --tls-key key.pem]
 ```
 
 ## Hub API
@@ -160,7 +171,7 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
 | `POST /api/auth/password` | `{"current": "…", "new": "…"}` (no `current` needed while none is set) |
 
 ```sh
-curl -u x:<password> -X POST http://hub-host:8700/api/services/llama/start
+curl -k -u x:<password> -X POST https://hub-host:8700/api/services/llama/start
 ```
 
 ## License

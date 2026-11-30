@@ -35,17 +35,25 @@ for n in node1 node2 node3; do
 done
 cfg="${cfg%,}},\"services\":{}}"
 echo "$cfg" | docker exec -i $P-hub sh -c 'cat > /data/config.json'
-docker exec -d $P-hub servicehub --serve --listen 0.0.0.0 --key /data/hub.key --config /data/config.json
+docker exec -d $P-hub servicehub --serve --tls --listen 0.0.0.0 --key /data/hub.key --config /data/config.json
 sleep 1
 
-H=http://127.0.0.1:$HUBPORT; AUTH=()
-api()  { curl -s "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
-code() { curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
+H=https://127.0.0.1:$HUBPORT; AUTH=()
+api()  { curl -sk "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
+code() { curl -sk -o /dev/null -w '%{http_code}' "${AUTH[@]}" -H 'content-type: application/json' "$@"; }
 jq_()  { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 state(){ api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='$1'][0].get('status',{}).get('$2','')"; }
 put()  { api -X PUT $H/api/services/$1 -d "$2"; }
 act()  { api -X POST $H/api/services/$1/$2; }
 on()   { docker exec $P-$1 "${@:2}"; }
+
+echo "== https"
+check "plain http redirects to https" sh -c "curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1:$HUBPORT/x?y=1 | grep -qx '301 https://127.0.0.1:$HUBPORT/x?y=1'"
+check "certificate covers hub hostname" sh -c "docker exec $P-hub openssl x509 -in /data/tls.crt -noout -ext subjectAltName | grep -q \"DNS:\$(docker exec $P-hub hostname)\""
+docker exec $P-hub cat /data/tls.crt | docker exec -i $P-node1 sh -c 'cat > /tmp/hub.crt'
+check "cert verifies when trusted (by hostname)" docker exec $P-node1 curl -sf --cacert /tmp/hub.crt -o /dev/null https://$(docker exec $P-hub hostname):8700/api/auth
+check "certificate valid <= 825 days" sh -c "docker exec $P-hub openssl x509 -in /data/tls.crt -noout -checkend \$((826*86400)) | grep -q 'will expire'"
+check "certificate reused after restart" sh -c "a=\$(docker exec $P-hub md5sum /data/tls.crt); docker exec $P-hub pkill -f 'servicehub --serve'; sleep 0.5; docker exec -d $P-hub servicehub --serve --tls --listen 0.0.0.0 --key /data/hub.key --config /data/config.json; sleep 1; test \"\$a\" = \"\$(docker exec $P-hub md5sum /data/tls.crt)\""
 
 echo "== nodes and auth"
 check "all 3 nodes online" test "$(api $H/api/state | jq_ "sum(n['online'] for n in d['nodes'])")" = 3
@@ -53,7 +61,7 @@ check "open while no password" test "$(code $H/api/state)" = 200
 api -c jar -X POST $H/api/auth/password -d '{"new":"test-password"}' >/dev/null
 check "locked after password set" test "$(code $H/api/state)" = 401
 check "basic auth works" test "$(code -u x:test-password $H/api/state)" = 200
-KEY=$(curl -s -b jar -H 'content-type: application/json' -X POST $H/api/keys -d '{"name":"test"}' | jq_ "d['key']")
+KEY=$(curl -sk -b jar -H 'content-type: application/json' -X POST $H/api/keys -d '{"name":"test"}' | jq_ "d['key']")
 AUTH=(-H "Authorization: Bearer $KEY")
 check "API key works" test "$(code $H/api/state)" = 200
 check "API key cannot manage keys" test "$(code $H/api/keys)" = 401
@@ -69,12 +77,15 @@ check "env applied" sh -c "docker exec $P-node1 cat /proc/\$(docker exec $P-node
 check "property MemoryMax applied" test "$(on node1 systemctl show -P MemoryMax servicehub-web)" = 209715200
 check "service reachable from another container" docker exec $P-node2 curl -sf -o /dev/null http://node1:8000/
 check "second start says already" test "$(act web start | jq_ "d.get('already')")" = True
-check "logs come back" sh -c "curl -s ${AUTH[*]@Q} '$H/api/services/web/logs?lines=20' | grep -q 'Started servicehub-web'"
+check "logs come back" sh -c "curl -sk ${AUTH[*]@Q} '$H/api/services/web/logs?lines=20' | grep -q 'Started servicehub-web'"
 pid1=$(state web pid); act web restart >/dev/null; sleep 1
 check "restart gives new pid" test "$(state web pid)" != "$pid1" -a "$(state web state)" = active
 check "delete refused while running" test "$(code -X DELETE $H/api/services/web)" = 409
 check "stop" test "$(act web stop | jq_ "d['status']['state']")" = inactive
 check "unit gone after stop (transient)" test "$(on node1 systemctl show -P LoadState servicehub-web)" = not-found
+put link '{"node":"node1","cmd":"true","url":":8000/files"}' >/dev/null
+check "url :port resolves to the node" test "$(api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='link'][0]['link']")" = http://node1:8000/files
+check "bad url rejected" test "$(code -X PUT $H/api/services/x -d '{"node":"node1","cmd":"true","url":"ftp://x"}')" = 400
 check "delete when stopped" test "$(code -X DELETE $H/api/services/web)" = 200
 
 echo "== commands and failures"

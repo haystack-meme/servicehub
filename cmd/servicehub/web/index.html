@@ -57,6 +57,8 @@ th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; p
 td { padding: 11px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 tr:last-child td { border-bottom: none; }
 .svc-name { font-weight: 600; }
+.open { font-size: 12px; font-weight: 600; color: var(--accent); text-decoration: none; margin-left: 6px; padding: 1px 7px; border-radius: 5px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.open:hover { text-decoration: underline; }
 .svc-desc { color: var(--muted); font-size: 12.5px; }
 .cmd { font: 12px var(--mono); color: var(--muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--idle-bg); color: var(--idle); }
@@ -134,7 +136,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
         <div><label>Name <small>→ &lt;prefix&gt;&lt;name&gt;.service on the node</small></label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
         <div><label>Node</label><select name="node" required></select></div>
       </div>
-      <label>Description <small>optional</small></label><input name="description" placeholder="what it does">
+      <div class="row2">
+        <div><label>Description <small>optional</small></label><input name="description" placeholder="what it does"></div>
+        <div><label>Link <small>optional: <code>:8080</code> = port on its node, or a full URL</small></label><input name="url" placeholder=":8080"></div>
+      </div>
       <label>Command <small>run directly, not through a shell; quotes work as in sh</small></label>
       <textarea name="cmd" rows="4" required placeholder="/usr/bin/python3 -m http.server 8000"></textarea>
       <div class="row2">
@@ -275,7 +280,7 @@ function renderServices() {
     const running = st && ['active', 'activating', 'reloading'].includes(st.state);
     const reachable = !!st && !b;
     return `<tr>
-      <td><div class="svc-name">${esc(s.name)}</div>${s.description ? `<div class="svc-desc">${esc(s.description)}</div>` : ''}</td>
+      <td><div class="svc-name">${esc(s.name)}${s.link && running ? ` <a class="open" href="${esc(s.link)}" target="_blank" rel="noopener" title="${esc(s.link)}">Open ↗</a>` : ''}</div>${s.description ? `<div class="svc-desc">${esc(s.description)}</div>` : ''}</td>
       <td><span class="pill">${esc(s.node)}</span></td>
       <td><span class="badge ${cls}">${badge}</span>${meta ? `<div class="meta">${meta}</div>` : ''}</td>
       <td class="hide-sm"><div class="cmd" title="${esc(s.cmd)}">${esc(s.cmd)}</div></td>
@@ -356,6 +361,7 @@ function openEdit(name) {
   f.name.value = name || ''; f.name.disabled = !!name;
   f.node.value = s.node || state.nodes[0]?.name || '';
   f.description.value = s.description || '';
+  f.url.value = s.url || '';
   f.cmd.value = s.cmd || '';
   f.workdir.value = s.workdir || ''; f.user.value = s.user || ''; f.groups.value = s.groups || '';
   f.env.value = kvToText(s.env); f.properties.value = kvToText(s.properties);
@@ -371,6 +377,7 @@ $('#editform').addEventListener('submit', async (ev) => {
     const name = f.name.value.trim();
     const body = {
       node: f.node.value, description: f.description.value.trim() || undefined,
+      url: f.url.value.trim() || undefined,
       cmd: f.cmd.value.trim().replace(/\s*\\?\n\s*/g, ' '),
       workdir: f.workdir.value.trim() || undefined, user: f.user.value.trim() || undefined,
       groups: f.groups.value.trim() || undefined,

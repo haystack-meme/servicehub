@@ -7,6 +7,7 @@ set -eu
 need_hub
 make -s all
 user=$(on "$HUB" 'id -un')
+scheme=http; [ "$HUB_TLS" = 1 ] && scheme=https
 tmp=$(mktemp); render deploy/servicehub.service "$HUB_PORT" "$user" > "$tmp"
 put "$HUB" bin/servicehub /tmp/servicehub.new
 put "$HUB" "$tmp" "/tmp/$HUB_UNIT.service"; rm -f "$tmp"
@@ -19,5 +20,5 @@ sudo install -m 0644 /tmp/$HUB_UNIT.service /etc/systemd/system/ && rm -f /tmp/$
 sudo systemctl daemon-reload
 sudo systemctl enable $HUB_UNIT >/dev/null 2>&1
 sudo systemctl restart $HUB_UNIT"
-[ -n "$(on "$HUB" "test -f $HUB_DIR/auth.json && echo y")" ] || echo "no password set yet: open http://$HUB:$HUB_PORT and set one"
-echo "hub on $HUB:$HUB_PORT, key $(on "$HUB" "$HUB_DIR/servicehub --pubkey --key $HUB_DIR/hub.key")"
+[ -n "$(on "$HUB" "test -f $HUB_DIR/auth.json && echo y")" ] || echo "no password set yet: open $scheme://$HUB:$HUB_PORT and set one"
+echo "hub on $scheme://$HUB:$HUB_PORT, key $(on "$HUB" "$HUB_DIR/servicehub --pubkey --key $HUB_DIR/hub.key")"
