@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/haystack-meme/servicehub/internal/keys"
@@ -71,7 +72,20 @@ type Defaults struct {
 	Properties map[string]string `json:"properties,omitempty"`
 }
 
+// Settings are hub-wide options, editable in the UI.
+type Settings struct {
+	UnitPrefix string `json:"unitPrefix,omitempty"` // services run as <prefix><name>.service; default svchub-
+}
+
+func (s Settings) Prefix() string {
+	if s.UnitPrefix == "" {
+		return proto.DefaultPrefix
+	}
+	return s.UnitPrefix
+}
+
 type Config struct {
+	Settings Settings           `json:"settings"`
 	Defaults Defaults           `json:"defaults"`
 	Nodes    map[string]Node    `json:"nodes"`
 	Services map[string]Service `json:"services"`
@@ -83,6 +97,7 @@ type Hub struct {
 	pub     ed25519.PublicKey
 	mu      sync.Mutex
 	clients map[string]*http.Client // key: addr|pubkey
+	prefix  atomic.Value             // current unit prefix (string), refreshed on every config load
 	opLocks sync.Map
 }
 
@@ -156,6 +171,8 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	mux.HandleFunc("POST /api/services/{name}/{action}", h.apiAction)
 	mux.HandleFunc("GET /api/services/{name}/logs", h.apiLogs)
 	mux.HandleFunc("GET /api/services/{name}/wait", h.apiWait)
+	mux.HandleFunc("GET /api/settings", h.apiGetSettings)
+	mux.HandleFunc("PUT /api/settings", h.apiPutSettings)
 	mux.HandleFunc("PUT /api/services/{name}", h.apiPut)
 	mux.HandleFunc("DELETE /api/services/{name}", h.apiDelete)
 	sub, _ := fs.Sub(webFS, "web")
@@ -202,6 +219,7 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 func (h *Hub) load() (*Config, error) {
 	b, err := os.ReadFile(h.path)
 	if errors.Is(err, os.ErrNotExist) {
+		h.prefix.Store(proto.DefaultPrefix)
 		return &Config{Nodes: map[string]Node{}, Services: map[string]Service{}}, nil
 	}
 	if err != nil {
@@ -217,6 +235,7 @@ func (h *Hub) load() (*Config, error) {
 	if c.Services == nil {
 		c.Services = map[string]Service{}
 	}
+	h.prefix.Store(c.Settings.Prefix())
 	return &c, nil
 }
 
@@ -295,6 +314,14 @@ func (h *Hub) call(ctx context.Context, n Node, method, path string, body any, o
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = strings.NewReader(string(b))
+	}
+	// every agent request carries the hub's unit prefix
+	if p, _ := h.prefix.Load().(string); p != "" {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "prefix=" + url.QueryEscape(p)
 	}
 	req, _ := http.NewRequestWithContext(ctx, method, "https://"+n.Addr+path, rd)
 	resp, err := c.Do(req)
@@ -411,7 +438,7 @@ func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
-	writeJSON(w, 200, map[string]any{"nodes": nodes, "services": svcs, "defaults": c.Defaults})
+	writeJSON(w, 200, map[string]any{"nodes": nodes, "services": svcs, "defaults": c.Defaults, "unitPrefix": c.Settings.Prefix()})
 }
 
 func (h *Hub) lookup(w http.ResponseWriter, name string) (*Config, Service, Node, bool) {
@@ -488,6 +515,70 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("%s %s@%s: ok=%v %s", action, name, s.Node, res.OK, res.Error)
 	writeJSON(w, code, res)
+}
+
+func (h *Hub) apiGetSettings(w http.ResponseWriter, r *http.Request) {
+	c, err := h.load()
+	if err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	writeJSON(w, 200, map[string]any{"unitPrefix": c.Settings.Prefix(), "defaultUnitPrefix": proto.DefaultPrefix})
+}
+
+// apiPutSettings changes hub settings. The unit prefix can only change while
+// nothing is running and every node is reachable; otherwise units started
+// under the old prefix would be orphaned (still running, invisible to the hub).
+func (h *Hub) apiPutSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		UnitPrefix string `json:"unitPrefix"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, 400, errBody(err))
+		return
+	}
+	if !proto.PrefixRE.MatchString(body.UnitPrefix) {
+		writeJSON(w, 400, errBody(errors.New("prefix: lowercase letters, digits and dashes, ending in \"-\" (e.g. svchub-), max 32 characters")))
+		return
+	}
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	c, err := h.load()
+	if err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	if body.UnitPrefix != c.Settings.Prefix() {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		var running, offline []string
+		for name, n := range c.Nodes {
+			var info proto.Info
+			if _, code, err := h.call(ctx, n, "GET", "/v1/info", nil, &info); err != nil || code != 200 {
+				offline = append(offline, name)
+			} else if len(info.Running) > 0 {
+				running = append(running, info.Running...)
+			}
+		}
+		sort.Strings(running)
+		sort.Strings(offline)
+		if len(offline) > 0 {
+			writeJSON(w, 409, errBody(fmt.Errorf("can't check for running services on %s (offline); bring them online first", strings.Join(offline, ", "))))
+			return
+		}
+		if len(running) > 0 {
+			writeJSON(w, 409, errBody(fmt.Errorf("stop all services first (running: %s)", strings.Join(running, ", "))))
+			return
+		}
+	}
+	c.Settings.UnitPrefix = body.UnitPrefix
+	if err := h.save(c); err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	h.prefix.Store(body.UnitPrefix)
+	log.Printf("unit prefix set to %q", body.UnitPrefix)
+	writeJSON(w, 200, map[string]any{"ok": true, "unitPrefix": body.UnitPrefix})
 }
 
 // apiWait: GET /api/services/{name}/wait?for=ready|stopped&timeout=SECONDS

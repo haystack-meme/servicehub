@@ -13,9 +13,13 @@ const Version = "1.0.0"
 var NameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // DefaultPrefix is the agent's default unit name prefix.
-const DefaultPrefix = "servicehub-"
+const DefaultPrefix = "svchub-"
 
-var PrefixRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*-$`)
+// PrefixRE: lowercase letters, digits and dashes, ending in "-" (max 32).
+var PrefixRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}-$`)
+
+// BaseRE matches prefix+name (a unit name without ".service").
+var BaseRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,95}$`)
 
 // Spec is what the hub sends to start a service.
 type Spec struct {

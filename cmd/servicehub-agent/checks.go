@@ -314,7 +314,7 @@ func resumeMonitors() {
 	ents, _ := os.ReadDir(runDir)
 	for _, e := range ents {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !proto.NameRE.MatchString(name) {
+		if !ok || !proto.BaseRE.MatchString(name) {
 			continue
 		}
 		st, err := status(context.Background(), name)

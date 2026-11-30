@@ -33,7 +33,7 @@ func main() {
 	listen := flag.String("listen", "0.0.0.0", "listen address (with --serve)")
 	keyPath := flag.String("key", "/etc/servicehub/agent.key", "private key file")
 	hubPub := flag.String("hub-pubkey", "", "hub public key (shk1:... or @file); only this hub may connect")
-	prefix := flag.String("unit-prefix", proto.DefaultPrefix, "prefix of the systemd units this agent manages (<prefix><name>.service)")
+	prefix := flag.String("unit-prefix", proto.DefaultPrefix, "unit prefix used when the hub doesn't send one (the hub's setting normally decides)")
 	version := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -55,7 +55,7 @@ func main() {
 		fmt.Println(keys.FormatPub(k.Public().(ed25519.PublicKey)))
 	case *serve:
 		if !proto.PrefixRE.MatchString(*prefix) {
-			log.Fatal("--unit-prefix must be letters/digits/._- and end with \"-\"")
+			log.Fatal("--unit-prefix must be lowercase letters/digits/dashes and end with \"-\"")
 		}
 		unitPrefix = *prefix
 		runServer(*listen, *port, *keyPath, *hubPub)
@@ -66,9 +66,20 @@ func main() {
 	}
 }
 
+// unitPrefix is the fallback; normally each request carries ?prefix= (the
+// hub's unit prefix setting). Handlers work with the "base" = prefix+name.
 var unitPrefix = proto.DefaultPrefix
 
-func unitOf(name string) string { return unitPrefix + name + ".service" }
+func unitOf(base string) string { return base + ".service" }
+
+// reqPrefix returns the prefix sent by the hub, or the fallback.
+func reqPrefix(r *http.Request) (string, bool) {
+	p := r.URL.Query().Get("prefix")
+	if p == "" {
+		return unitPrefix, true
+	}
+	return p, proto.PrefixRE.MatchString(p)
+}
 
 func runServer(addr string, port int, keyPath, hubPub string) {
 	priv, err := keys.Load(keyPath)
@@ -217,7 +228,7 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 	for k, v := range spec.Properties {
 		props[k] = v
 	}
-	argv := []string{"systemd-run", "--unit=" + unitOf(name), "--description=" + unitPrefix + name + " (servicehub)",
+	argv := []string{"systemd-run", "--unit=" + unitOf(name), "--description=" + name + " (servicehub)",
 		"--uid=" + user, "--gid=" + user, "--collect"}
 	for k, v := range props {
 		argv = append(argv, "-p", k+"="+v)
@@ -301,7 +312,12 @@ func handleLogs(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 func handleInfo(w http.ResponseWriter, r *http.Request) {
-	info := proto.Info{Prefix: unitPrefix, Version: proto.Version, CPUs: runtime.NumCPU(), Running: []string{}}
+	prefix, ok := reqPrefix(r)
+	if !ok {
+		writeJSON(w, 400, proto.Result{Error: "invalid prefix"})
+		return
+	}
+	info := proto.Info{Prefix: prefix, Version: proto.Version, CPUs: runtime.NumCPU(), Running: []string{}}
 	info.Hostname, _ = os.Hostname()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		fmt.Sscan(string(b), &info.UptimeSec)
@@ -324,10 +340,24 @@ func handleInfo(w http.ResponseWriter, r *http.Request) {
 		}
 		f.Close()
 	}
-	out, _, _ := run(r.Context(), "systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating", unitPrefix+"*")
+	out, _, _ := run(r.Context(), "systemctl", "list-units", "--plain", "--no-legend", "--state=active,activating", prefix+"*")
+	var units []string
 	for _, f := range strings.Split(out, "\n") {
 		if fs := strings.Fields(f); len(fs) > 0 {
-			info.Running = append(info.Running, fs[0])
+			units = append(units, fs[0])
+		}
+	}
+	// only transient units are Service Hub's (the prefix may also match real
+	// units, e.g. the agent's own haystack-servicehub-agent.service)
+	if len(units) > 0 {
+		out, _, _ := run(r.Context(), append([]string{"systemctl", "show", "-p", "Id,Transient"}, units...)...)
+		var id string
+		for _, l := range strings.Split(out, "\n") {
+			if v, ok := strings.CutPrefix(l, "Id="); ok {
+				id = v
+			} else if l == "Transient=yes" && id != "" {
+				info.Running = append(info.Running, id)
+			}
 		}
 	}
 	writeJSON(w, 200, info)
@@ -338,11 +368,12 @@ func handleInfo(w http.ResponseWriter, r *http.Request) {
 func withName(h func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		n := r.PathValue("name")
-		if !proto.NameRE.MatchString(n) {
-			writeJSON(w, 400, proto.Result{Error: "invalid service name"})
+		prefix, ok := reqPrefix(r)
+		if !proto.NameRE.MatchString(n) || !ok {
+			writeJSON(w, 400, proto.Result{Error: "invalid service name or prefix"})
 			return
 		}
-		h(w, r, n)
+		h(w, r, prefix+n) // everything below works on the unit base name
 	}
 }
 

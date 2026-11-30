@@ -71,18 +71,18 @@ put web '{"node":"node1","cmd":"python3 -m http.server 8000 --directory /tmp","e
 check "start" test "$(act web start | jq_ "d['ok']")" = True
 sleep 1
 check "state active" test "$(state web state)" = active
-check "unit named servicehub-web.service" test "$(state web unit)" = servicehub-web.service
-check "runs as demo user" test "$(on node1 systemctl show -P User servicehub-web)" = demo
-check "env applied" sh -c "docker exec $P-node1 cat /proc/\$(docker exec $P-node1 systemctl show -P MainPID servicehub-web)/environ | tr '\0' '\n' | grep -qx PYTHONUNBUFFERED=1"
-check "property MemoryMax applied" test "$(on node1 systemctl show -P MemoryMax servicehub-web)" = 209715200
+check "unit named svchub-web.service" test "$(state web unit)" = svchub-web.service
+check "runs as demo user" test "$(on node1 systemctl show -P User svchub-web)" = demo
+check "env applied" sh -c "docker exec $P-node1 cat /proc/\$(docker exec $P-node1 systemctl show -P MainPID svchub-web)/environ | tr '\0' '\n' | grep -qx PYTHONUNBUFFERED=1"
+check "property MemoryMax applied" test "$(on node1 systemctl show -P MemoryMax svchub-web)" = 209715200
 check "service reachable from another container" docker exec $P-node2 curl -sf -o /dev/null http://node1:8000/
 check "second start says already" test "$(act web start | jq_ "d.get('already')")" = True
-check "logs come back" sh -c "curl -sk ${AUTH[*]@Q} '$H/api/services/web/logs?lines=20' | grep -q 'Started servicehub-web'"
+check "logs come back" sh -c "curl -sk ${AUTH[*]@Q} '$H/api/services/web/logs?lines=20' | grep -q 'Started svchub-web'"
 pid1=$(state web pid); act web restart >/dev/null; sleep 1
 check "restart gives new pid" test "$(state web pid)" != "$pid1" -a "$(state web state)" = active
 check "delete refused while running" test "$(code -X DELETE $H/api/services/web)" = 409
 check "stop" test "$(act web stop | jq_ "d['status']['state']")" = inactive
-check "unit gone after stop (transient)" test "$(on node1 systemctl show -P LoadState servicehub-web)" = not-found
+check "unit gone after stop (transient)" test "$(on node1 systemctl show -P LoadState svchub-web)" = not-found
 put link '{"node":"node1","cmd":"true","url":":8000/files"}' >/dev/null
 check "url :port resolves to the node" test "$(api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='link'][0]['link']")" = http://node1:8000/files
 check "bad url rejected" test "$(code -X PUT $H/api/services/x -d '{"node":"node1","cmd":"true","url":"ftp://x"}')" = 400
@@ -91,7 +91,7 @@ check "delete when stopped" test "$(code -X DELETE $H/api/services/web)" = 200
 echo "== commands and failures"
 put quote "{\"node\":\"node2\",\"cmd\":\"sh -c 'echo \\\"a & b\\\" \\\"\$HOME\\\"; sleep 60'\"}" >/dev/null
 act quote start >/dev/null; sleep 1
-check "quoting passes through exactly" sh -c "docker exec $P-node2 journalctl -u servicehub-quote -o cat | grep -qx 'a & b /home/demo'"
+check "quoting passes through exactly" sh -c "docker exec $P-node2 journalctl -u svchub-quote -o cat | grep -qx 'a & b /home/demo'"
 act quote stop >/dev/null
 put crash '{"node":"node2","cmd":"sh -c \"echo boom; exit 3\"","properties":{"RestartSec":"1"}}' >/dev/null
 check "crash on startup reported" test "$(act crash start | jq_ "d['ok']")" = False
@@ -106,12 +106,12 @@ r=$(act nouser start)
 check "bad user reported as error" test "$(echo "$r" | jq_ "d['ok']")" = False
 check "error includes the reason" sh -c "echo ${r@Q} | grep -q 217/USER"
 act nouser stop >/dev/null
-on node3 sh -c 'printf "[Service]\nExecStart=/bin/sleep 1000\n" > /etc/systemd/system/servicehub-real.service && systemctl daemon-reload'
+on node3 sh -c 'printf "[Service]\nExecStart=/bin/sleep 1000\n" > /etc/systemd/system/svchub-real.service && systemctl daemon-reload'
 put real '{"node":"node3","cmd":"true"}' >/dev/null
 check "refuses unit that has a real unit file (start)" test "$(code -X POST $H/api/services/real/start)" = 409
-on node3 systemctl start servicehub-real
+on node3 systemctl start svchub-real
 check "refuses unit that has a real unit file (stop)" test "$(code -X POST $H/api/services/real/stop)" = 409
-check "real unit left running" test "$(on node3 systemctl is-active servicehub-real)" = active
+check "real unit left running" test "$(on node3 systemctl is-active svchub-real)" = active
 
 echo "== concurrency"
 put par '{"node":"node3","cmd":"sleep 300"}' >/dev/null
@@ -185,6 +185,28 @@ on node1 pkill -f 'http.server 8104'
 check "wait?for=stopped ok when stopped" test "$(api "$H/api/services/portsvc/wait?for=stopped&timeout=5" | jq_ "d['ok']")" = True
 check "bad check rejected (two kinds)" test "$(code -X PUT $H/api/services/x -d '{"node":"node1","cmd":"true","ready":{"tcp":1,"http":":1/"}}')" = 400
 for s_ in slow slow2; do act $s_ stop >/dev/null; done
+
+echo "== unit prefix setting"
+act par stop >/dev/null   # nothing may run while the prefix changes
+check "default prefix is svchub-" test "$(api $H/api/settings | jq_ "d['unitPrefix']")" = svchub-
+put pfx '{"node":"node1","cmd":"sleep 600"}' >/dev/null
+act pfx start >/dev/null
+check "change refused while a service runs" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"lab-"}')" = 409
+check "...and the error names it" sh -c "curl -sk ${AUTH[*]@Q} -X PUT $H/api/settings -d '{\"unitPrefix\":\"lab-\"}' | grep -q svchub-pfx.service"
+act pfx stop >/dev/null
+check "invalid prefix rejected" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"Bad_Prefix"}')" = 400
+check "prefix without trailing dash rejected" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"lab"}')" = 400
+check "change allowed when nothing runs" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"lab-"}')" = 200
+act pfx start >/dev/null
+check "new services use the new prefix" test "$(on node1 systemctl is-active lab-pfx.service)" = active
+check "status reports the new unit" test "$(state pfx unit)" = lab-pfx.service
+check "node running list uses the new prefix" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node1'][0]['info']['running']")" = "['lab-pfx.service']"
+act pfx stop >/dev/null
+check "prefix matching a real unit (the agent's own) does not block a change" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"servicehub-"}')" = 200
+check "...and that real unit is not listed as a running service" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node1'][0]['info']['running']")" = "[]"
+api -X PUT $H/api/settings -d '{"unitPrefix":"svchub-"}' >/dev/null
+api -X DELETE $H/api/services/pfx >/dev/null
+act par start >/dev/null   # for the node reboot test below
 
 echo "== node outages"
 docker restart $P-node3 >/dev/null; sleep 4

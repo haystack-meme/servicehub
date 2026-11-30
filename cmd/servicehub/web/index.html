@@ -115,6 +115,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
   <div><h1>Service Hub</h1><div class="sub" id="sub">connecting…</div></div>
   <div class="spacer"></div>
   <button class="btn" id="refresh" title="Refresh now">Refresh</button>
+  <button class="btn" id="setbtn">Settings</button>
   <button class="btn" id="keysbtn">API keys</button>
   <button class="btn hidden" id="pwbtn">Change password</button>
   <button class="btn hidden" id="logout">Log out</button>
@@ -135,7 +136,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
     <div class="hd"><h3 id="edittitle">New service</h3></div>
     <div class="bd">
       <div class="row2">
-        <div><label>Name <small>→ &lt;prefix&gt;&lt;name&gt;.service on the node</small></label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
+        <div><label>Name <small id="unitpreview">→ &lt;prefix&gt;&lt;name&gt;.service on the node</small></label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
         <div><label>Node</label><select name="node" required></select></div>
       </div>
       <div class="row2">
@@ -214,6 +215,23 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
     <div class="formerr" id="keyerr"></div>
     <table style="margin-top:6px"><thead><tr><th>Name</th><th>Key</th><th class="hide-sm">Created</th><th>Last used</th><th></th></tr></thead><tbody id="keylist"></tbody></table>
   </div>
+</dialog>
+
+<dialog id="settings">
+  <form id="setform">
+    <div class="hd"><h3>Settings</h3></div>
+    <div class="bd">
+      <label>Unit name prefix <small>lowercase letters, digits and dashes, ending in "-"</small></label>
+      <input name="unitPrefix" required pattern="[a-z0-9][a-z0-9\-]{0,30}-" maxlength="32" autocomplete="off">
+      <p class="meta" id="prefixpreview" style="margin:8px 0 0"></p>
+      <p class="meta" style="margin:8px 0 0">Every service runs on its node as <b>&lt;prefix&gt;&lt;name&gt;.service</b>, so you can tell Service Hub's services apart from everything else (<code>systemctl list-units '<span id="prefixglob"></span>*'</code>). The prefix can only be changed while no service is running.</p>
+      <div class="formerr" id="seterr"></div>
+    </div>
+    <div class="ft">
+      <button type="button" class="btn" onclick="this.closest('dialog').close()">Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
 </dialog>
 
 <div class="toast" id="toast"></div>
@@ -382,6 +400,8 @@ function openEdit(name) {
     f[k + 'Type'].value = t; f[k + 'Val'].value = t ? c[t] : ''; f[k + 'Timeout'].value = c.timeout || '';
   }
   $('#edittitle').textContent = name ? `Edit ${name}` : 'New service';
+  const up = () => { $('#unitpreview').textContent = `→ ${state.unitPrefix || ''}${f.name.value || '<name>'}.service on the node`; };
+  f.name.oninput = up; up();
   $('#del').style.display = name ? '' : 'none';
   $('#editerr').textContent = '';
   $('#edit').showModal();
@@ -427,6 +447,7 @@ async function loadAuth() {
   $('#pwbtn').classList.toggle('hidden', !auth.passwordSet || !auth.loggedIn);
   $('#logout').classList.toggle('hidden', !auth.passwordSet || !auth.loggedIn);
   $('#keysbtn').classList.toggle('hidden', !auth.loggedIn);
+  $('#setbtn').classList.toggle('hidden', !auth.loggedIn);
   if (auth.passwordSet && !auth.loggedIn) showLogin();
 }
 function showLogin() {
@@ -497,6 +518,32 @@ $('#keylist').addEventListener('click', async (ev) => {
   catch (e) { $('#keyerr').textContent = e.message; }
 });
 $('#keys').addEventListener('close', () => { $('#newkeyval').value = ''; });
+
+// ---- settings ----
+function previewPrefix() {
+  const p = $('#setform').unitPrefix.value;
+  const ex = state.services[0]?.name || 'llama';
+  $('#prefixpreview').innerHTML = `e.g. <span class="pill">${esc(p)}${esc(ex)}.service</span>`;
+  $('#prefixglob').textContent = p;
+}
+$('#setbtn').onclick = async () => {
+  $('#seterr').textContent = '';
+  try {
+    const st = await api('GET', '/api/settings');
+    $('#setform').unitPrefix.value = st.unitPrefix;
+    $('#setform').unitPrefix.placeholder = st.defaultUnitPrefix;
+    previewPrefix();
+    $('#settings').showModal();
+  } catch (e) { toast(e.message, true); }
+};
+$('#setform').unitPrefix.addEventListener('input', previewPrefix);
+$('#setform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    const r = await api('PUT', '/api/settings', { unitPrefix: ev.target.unitPrefix.value.trim() });
+    $('#settings').close(); toast(`Unit prefix is now ${r.unitPrefix}`); refresh();
+  } catch (e) { $('#seterr').textContent = e.message; }
+});
 
 $('#setpw').onclick = openPw;
 $('#pwbtn').onclick = openPw;

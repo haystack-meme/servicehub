@@ -32,8 +32,8 @@ certificates, and each side **pins** the other's public key; there is no CA:
 - the hub only talks to an agent whose key matches `nodes.<name>.pubkey` in its config.
 
 The agent runs as root because it calls `systemd-run`. It only ever touches
-units named `<prefix><name>.service` (prefix `servicehub-` by default), and
-refuses names that already belong to a real unit file.
+units named `<prefix><name>.service` and refuses names that already belong to
+a real unit file.
 
 **Web UI password.** A fresh hub has no password and is open to anyone who can
 reach it; the UI shows a banner until you set one (do that right after
@@ -81,7 +81,6 @@ Settings for the scripts go in `local.env` (gitignored):
 | `HUB_PORT` / `HUB_LISTEN` | `8700` / `0.0.0.0` | web UI address |
 | `HUB_TLS` | `1` | `1` = HTTPS with a self-signed certificate, `0` = plain HTTP |
 | `AGENT_PORT` | `8701` | agent port |
-| `UNIT_PREFIX` | `servicehub-` | managed services become `<prefix><name>.service` |
 | `HUB_UNIT` / `AGENT_UNIT` | `servicehub` / `servicehub-agent` | names of the hub's and agents' own units |
 
 ### Manual setup
@@ -106,6 +105,7 @@ UI edits the same file.
 
 ```json
 {
+  "settings": { "unitPrefix": "svchub-" },
   "defaults": { "user": "alice", "groups": "render video", "properties": { "After": "network-online.target" } },
   "nodes":    { "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…" } },
   "services": {
@@ -123,6 +123,11 @@ UI edits the same file.
 }
 ```
 
+- `settings.unitPrefix` (default `svchub-`, also in the UI under **Settings**):
+  every service runs on its node as `<prefix><name>.service`, so Service Hub's
+  services are easy to tell apart (`systemctl list-units 'svchub-*'`). It can
+  only change while no service is running and all nodes are online, so nothing
+  is left running under the old name.
 - `cmd` is split like a shell would (quotes and backslashes work) but runs
   directly, without a shell; use `sh -c '…'` for pipes or redirects.
 - `url` (optional) adds an "Open" link in the UI while the service runs:
@@ -135,7 +140,7 @@ UI edits the same file.
 ## Tests
 
 `test/integration/run.sh` starts a hub and three systemd nodes in Docker and
-runs ~70 end-to-end checks: HTTPS and redirect, readiness and stop checks (slow starts, crashes, SIGTERM-ignoring processes with children, agent restarts), auth and API keys, start/stop/restart/logs,
+runs ~85 end-to-end checks: the unit prefix setting, HTTPS and redirect, readiness and stop checks (slow starts, crashes, SIGTERM-ignoring processes with children, agent restarts), auth and API keys, start/stop/restart/logs,
 quoting, env and properties, crash handling, refusing real unit files,
 parallel starts, node reboots and outages, and key pinning in both directions.
 
@@ -203,7 +208,8 @@ Waiting fails early if the service stops, or crashes 3 times while waiting.
 ```
 servicehub-agent --keygen  [--key /etc/servicehub/agent.key]
 servicehub-agent --pubkey  [--key …]
-servicehub-agent --serve   --hub-pubkey shk1:…|@file [--port 8701] [--listen 0.0.0.0] [--unit-prefix servicehub-] [--key …]
+servicehub-agent --serve   --hub-pubkey shk1:…|@file [--port 8701] [--listen 0.0.0.0] [--key …]
+                           [--unit-prefix svchub-]   (fallback only; the hub sends its setting)
 
 servicehub --keygen | --pubkey [--key hub.key]
 servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config config.json] [--auth auth.json]
@@ -221,6 +227,7 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |
 | `GET /api/hub` | version and hub public key |
+| `GET /api/settings`, `PUT /api/settings` `{"unitPrefix": "svchub-"}` | hub settings |
 | `GET /api/auth` | `{passwordSet, loggedIn}` |
 | `POST /api/auth/login` / `logout` | `{"password": "…"}` → session cookie |
 | `GET /api/keys`, `POST /api/keys` `{"name"}`, `DELETE /api/keys/{id}` | API keys (session or password only; a new key is returned once) |
