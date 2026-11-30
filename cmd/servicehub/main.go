@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,6 +79,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1", "listen address (with --serve)")
 	keyPath := flag.String("key", "hub.key", "hub private key file")
 	cfgPath := flag.String("config", "config.json", "config file (nodes + services)")
+	authPath := flag.String("auth", "", "password file (default: auth.json next to --config)")
 	version := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -99,7 +100,10 @@ func main() {
 		}
 		fmt.Println(keys.FormatPub(k.Public().(ed25519.PublicKey)))
 	case *serve:
-		runHub(*listen, *port, *keyPath, *cfgPath)
+		if *authPath == "" {
+			*authPath = filepath.Join(filepath.Dir(*cfgPath), "auth.json")
+		}
+		runHub(*listen, *port, *keyPath, *cfgPath, *authPath)
 	default:
 		fmt.Fprintln(os.Stderr, "usage: servicehub --keygen | --pubkey | --serve [--port N] [--listen ADDR]  [--key FILE] [--config FILE]")
 		flag.PrintDefaults()
@@ -107,7 +111,7 @@ func main() {
 	}
 }
 
-func runHub(addr string, port int, keyPath, cfgPath string) {
+func runHub(addr string, port int, keyPath, cfgPath, authPath string) {
 	priv, err := keys.Load(keyPath)
 	if err != nil {
 		log.Fatalf("load key: %v (run --keygen first)", err)
@@ -133,13 +137,15 @@ func runHub(addr string, port int, keyPath, cfgPath string) {
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(sub))
 
-	var handler http.Handler = mux
-	if pw := os.Getenv("SERVICEHUB_PASSWORD"); pw != "" {
-		handler = basicAuth(pw, mux)
-	} else if addr != "127.0.0.1" && addr != "localhost" {
-		log.Printf("WARNING: listening on %s without SERVICEHUB_PASSWORD", addr)
+	auth, err := loadAuth(authPath)
+	if err != nil {
+		log.Fatalf("auth: %v", err)
 	}
-	srv := &http.Server{Addr: net.JoinHostPort(addr, strconv.Itoa(port)), Handler: logReq(handler), ReadHeaderTimeout: 10 * time.Second}
+	auth.register(mux)
+	if !auth.isSet() {
+		log.Printf("no password set yet: the web UI is open until one is set there")
+	}
+	srv := &http.Server{Addr: net.JoinHostPort(addr, strconv.Itoa(port)), Handler: logReq(auth.middleware(mux)), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("servicehub %s: http://%s  (config %s, hub key %s)", proto.Version, srv.Addr, cfgPath, keys.FormatPub(h.pub))
 	log.Fatal(srv.ListenAndServe())
 }
@@ -500,18 +506,6 @@ func shortErr(err error) string {
 		return "TLS rejected (agent does not trust this hub key?)"
 	}
 	return s
-}
-
-func basicAuth(pw string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, p, ok := r.BasicAuth()
-		if !ok || subtle.ConstantTimeCompare([]byte(p), []byte(pw)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Service Hub"`)
-			http.Error(w, "unauthorized", 401)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func logReq(next http.Handler) http.Handler {

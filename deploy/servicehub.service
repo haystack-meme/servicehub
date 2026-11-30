@@ -8,7 +8,6 @@ Type=simple
 User=@USER@
 Group=@USER@
 WorkingDirectory=@DIR@
-EnvironmentFile=-/etc/servicehub/hub.env
 ExecStart=@DIR@/servicehub --serve --port @PORT@ --listen @LISTEN@ --key @DIR@/hub.key --config @DIR@/config.json
 Restart=on-failure
 RestartSec=3

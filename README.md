@@ -35,10 +35,17 @@ The agent runs as root because it calls `systemd-run`. It only ever touches
 units named `<prefix><name>.service` (prefix `servicehub-` by default), and
 refuses names that already belong to a real unit file.
 
-The web UI is plain HTTP. Set `SERVICEHUB_PASSWORD` (HTTP basic auth, any
-username) whenever it listens on anything but localhost, and put it behind a
-TLS reverse proxy if the network is not trusted. Anyone who can log into the
-UI can run arbitrary commands, as any user, on every node.
+**Web UI password.** A fresh hub has no password and is open to anyone who can
+reach it; the UI shows a banner until you set one (do that right after
+installing). After that, the UI asks you to log in (30-day session cookie),
+and API clients can use HTTP basic auth with the password and any username.
+The password is stored as a PBKDF2-SHA256 hash in `auth.json` next to the
+config; changing it logs out every other session. Forgot it? Delete
+`auth.json` and restart the hub, then set a new one.
+
+The web UI is plain HTTP; put it behind a TLS reverse proxy if the network is
+not trusted. Anyone who can log into the UI can run arbitrary commands, as any
+user, on every node.
 
 ## Quick start
 
@@ -47,12 +54,12 @@ git clone https://github.com/haystack-meme/servicehub && cd servicehub
 make                                  # → bin/servicehub, bin/servicehub-agent (needs Go 1.27+)
 
 echo 'HUB=hub-host' > local.env       # ssh host that will run the hub
-deploy/install-hub.sh                 # installs to /opt/servicehub, prints the UI password
+deploy/install-hub.sh                 # installs to /opt/servicehub
 deploy/install-agent.sh node1 192.168.1.21
 deploy/install-agent.sh node2 192.168.1.22
 ```
 
-Open `http://hub-host:8700`, log in with the printed password, and add
+Open `http://hub-host:8700`, set a password (banner at the top), and add
 services. The deploy scripts use `ssh`/`scp` with sudo on each host, are safe
 to re-run for upgrades, and keep existing keys, config and password.
 
@@ -72,7 +79,7 @@ Settings for the scripts go in `local.env` (gitignored):
 ```sh
 # hub
 servicehub --keygen --key hub.key                # prints the hub public key
-SERVICEHUB_PASSWORD=secret servicehub --serve --listen 0.0.0.0 --port 8700 --key hub.key --config config.json
+servicehub --serve --listen 0.0.0.0 --port 8700 --key hub.key --config config.json
 
 # each node (as root)
 servicehub-agent --keygen --key /etc/servicehub/agent.key    # prints the agent public key
@@ -120,8 +127,7 @@ servicehub-agent --pubkey  [--key …]
 servicehub-agent --serve   --hub-pubkey shk1:…|@file [--port 8701] [--listen 0.0.0.0] [--unit-prefix servicehub-] [--key …]
 
 servicehub --keygen | --pubkey [--key hub.key]
-servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config config.json]
-           env SERVICEHUB_PASSWORD enables basic auth
+servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config config.json] [--auth auth.json]
 ```
 
 ## Hub API
@@ -134,9 +140,12 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |
 | `GET /api/hub` | version and hub public key |
+| `GET /api/auth` | `{passwordSet, loggedIn}` |
+| `POST /api/auth/login` / `logout` | `{"password": "…"}` → session cookie |
+| `POST /api/auth/password` | `{"current": "…", "new": "…"}` (no `current` needed while none is set) |
 
 ```sh
-curl -u x:$SERVICEHUB_PASSWORD -X POST http://hub-host:8700/api/services/llama/start
+curl -u x:<password> -X POST http://hub-host:8700/api/services/llama/start
 ```
 
 ## License
