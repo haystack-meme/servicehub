@@ -1,0 +1,144 @@
+# Service Hub
+
+Start, stop and watch long-running processes on the machines in your home lab
+or LAN from one web page, without writing unit files on every box.
+
+One machine runs the **hub** (web UI + JSON API) and holds every service
+definition. Each machine runs a tiny **agent** that turns hub commands into
+*transient* systemd units with `systemd-run`. Nothing about a service is
+stored on the nodes: once it is stopped, or the node reboots, it is gone.
+
+```
+browser ──http──▶ servicehub (hub, :8700) ──mutual TLS──▶ servicehub-agent (:8701, each node) ──▶ systemd-run
+                   config.json, hub.key                    /etc/servicehub/{agent.key,hub.pub}
+```
+
+- Two static Go binaries, no dependencies, no database, no containers.
+- Web UI: node health (load, memory, uptime), service state, PID, uptime,
+  memory, restart count, start/stop/restart, live logs, add/edit/delete services.
+- Services restart on failure (`Restart=on-failure`) and log to the journal.
+- Typical use: GPU inference servers (llama.cpp, stable-diffusion.cpp, …) that
+  you switch between, dev servers, one-off jobs on spare machines.
+
+Requires Linux with systemd on every node, root (or passwordless sudo) for the
+agent, and `ssh` + `python3` on the hub host if you use the deploy scripts.
+
+## Security model
+
+Hub and agents each have an ed25519 keypair. They talk TLS 1.3 with client
+certificates, and each side **pins** the other's public key; there is no CA:
+
+- an agent only accepts connections from the hub key in `/etc/servicehub/hub.pub`;
+- the hub only talks to an agent whose key matches `nodes.<name>.pubkey` in its config.
+
+The agent runs as root because it calls `systemd-run`. It only ever touches
+units named `<prefix><name>.service` (prefix `servicehub-` by default), and
+refuses names that already belong to a real unit file.
+
+The web UI is plain HTTP. Set `SERVICEHUB_PASSWORD` (HTTP basic auth, any
+username) whenever it listens on anything but localhost, and put it behind a
+TLS reverse proxy if the network is not trusted. Anyone who can log into the
+UI can run arbitrary commands, as any user, on every node.
+
+## Quick start
+
+```sh
+git clone https://github.com/haystack-meme/servicehub && cd servicehub
+make                                  # → bin/servicehub, bin/servicehub-agent (needs Go 1.27+)
+
+echo 'HUB=hub-host' > local.env       # ssh host that will run the hub
+deploy/install-hub.sh                 # installs to /opt/servicehub, prints the UI password
+deploy/install-agent.sh node1 192.168.1.21
+deploy/install-agent.sh node2 192.168.1.22
+```
+
+Open `http://hub-host:8700`, log in with the printed password, and add
+services. The deploy scripts use `ssh`/`scp` with sudo on each host, are safe
+to re-run for upgrades, and keep existing keys, config and password.
+
+Settings for the scripts go in `local.env` (gitignored):
+
+| variable | default | |
+|---|---|---|
+| `HUB` | – | ssh host running the hub (required) |
+| `HUB_DIR` | `/opt/servicehub` | hub binary, `hub.key`, `config.json` |
+| `HUB_PORT` / `HUB_LISTEN` | `8700` / `0.0.0.0` | web UI address |
+| `AGENT_PORT` | `8701` | agent port |
+| `UNIT_PREFIX` | `servicehub-` | managed services become `<prefix><name>.service` |
+| `HUB_UNIT` / `AGENT_UNIT` | `servicehub` / `servicehub-agent` | names of the hub's and agents' own units |
+
+### Manual setup
+
+```sh
+# hub
+servicehub --keygen --key hub.key                # prints the hub public key
+SERVICEHUB_PASSWORD=secret servicehub --serve --listen 0.0.0.0 --port 8700 --key hub.key --config config.json
+
+# each node (as root)
+servicehub-agent --keygen --key /etc/servicehub/agent.key    # prints the agent public key
+servicehub-agent --serve --port 8701 --hub-pubkey shk1:<hub key> --key /etc/servicehub/agent.key
+```
+then add the node to the hub's `config.json` with its address and public key.
+Unit file templates are in `deploy/`.
+
+## Configuration
+
+`config.json` on the hub (see [`config.example.json`](config.example.json)).
+The hub re-reads it on every request, so hand edits apply immediately; the web
+UI edits the same file.
+
+```json
+{
+  "defaults": { "user": "alice", "groups": "render video", "properties": { "After": "network-online.target" } },
+  "nodes":    { "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…" } },
+  "services": {
+    "llama": {
+      "node": "gpu-box",
+      "description": "llama.cpp on :8080",
+      "cmd": "/opt/llama.cpp/bin/llama-server -m /models/model.gguf --port 8080",
+      "workdir": "/home/alice",
+      "user": "alice", "groups": "render video",
+      "env": { "KEY": "value" },
+      "properties": { "MemoryMax": "8G" }
+    }
+  }
+}
+```
+
+- `cmd` is split like a shell would (quotes and backslashes work) but runs
+  directly, without a shell; use `sh -c '…'` for pipes or redirects.
+- `user` is required, per service or in `defaults`. `workdir` defaults to that
+  user's home. `properties` are passed to `systemd-run -p`.
+- Per-service values override `defaults`; `env` and `properties` are merged.
+- Changes apply on the next start or restart.
+
+## Command reference
+
+```
+servicehub-agent --keygen  [--key /etc/servicehub/agent.key]
+servicehub-agent --pubkey  [--key …]
+servicehub-agent --serve   --hub-pubkey shk1:…|@file [--port 8701] [--listen 0.0.0.0] [--unit-prefix servicehub-] [--key …]
+
+servicehub --keygen | --pubkey [--key hub.key]
+servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config config.json]
+           env SERVICEHUB_PASSWORD enables basic auth
+```
+
+## Hub API
+
+| | |
+|---|---|
+| `GET /api/state` | nodes (online, load, memory, uptime) and services with live state |
+| `POST /api/services/{name}/start\|stop\|restart` | |
+| `GET /api/services/{name}/logs?lines=300` | journal output (text) |
+| `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
+| `DELETE /api/services/{name}` | remove a definition (must be stopped) |
+| `GET /api/hub` | version and hub public key |
+
+```sh
+curl -u x:$SERVICEHUB_PASSWORD -X POST http://hub-host:8700/api/services/llama/start
+```
+
+## License
+
+MIT

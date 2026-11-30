@@ -1,0 +1,13 @@
+[Unit]
+Description=Service Hub node agent (manages transient @UNIT_PREFIX@* units for the hub)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/servicehub-agent --serve --port @PORT@ --unit-prefix @UNIT_PREFIX@ --key /etc/servicehub/agent.key --hub-pubkey @/etc/servicehub/hub.pub
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

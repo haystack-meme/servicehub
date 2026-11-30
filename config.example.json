@@ -1,0 +1,27 @@
+{
+  "defaults": {
+    "user": "alice",
+    "groups": "render video",
+    "properties": { "After": "network-online.target" }
+  },
+  "nodes": {
+    "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…filled in by deploy/install-agent.sh…" },
+    "pi":      { "addr": "192.168.1.30:8701", "pubkey": "shk1:…" }
+  },
+  "services": {
+    "llama": {
+      "node": "gpu-box",
+      "description": "llama.cpp server on :8080",
+      "cmd": "/opt/llama.cpp/bin/llama-server -m /models/model.gguf --host 0.0.0.0 --port 8080",
+      "workdir": "/home/alice"
+    },
+    "files": {
+      "node": "pi",
+      "cmd": "/usr/bin/python3 -m http.server 8000 --directory /srv/files",
+      "user": "www-data",
+      "groups": "",
+      "env": { "PYTHONUNBUFFERED": "1" },
+      "properties": { "MemoryMax": "256M" }
+    }
+  }
+}

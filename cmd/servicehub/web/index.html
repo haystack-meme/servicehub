@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Hub</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='5' fill='%233b82f6'/><circle cx='5' cy='8' r='3' fill='%2310b981'/><circle cx='27' cy='8' r='3' fill='%2310b981'/><circle cx='16' cy='28' r='3' fill='%2310b981'/><path d='M7 9l6 5M25 9l-6 5M16 21v4' stroke='%2394a3b8' stroke-width='2'/></svg>">
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --panel2: #f1f3f6; --border: #e2e5ea;
+  --text: #16191d; --muted: #6b7280; --accent: #2563eb; --accent-text: #fff;
+  --ok: #059669; --ok-bg: #d1fae5; --warn: #b45309; --warn-bg: #fef3c7;
+  --bad: #dc2626; --bad-bg: #fee2e2; --idle: #6b7280; --idle-bg: #eceef1;
+  --shadow: 0 1px 2px rgba(0,0,0,.05), 0 1px 8px rgba(0,0,0,.04);
+  --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1116; --panel: #161a21; --panel2: #1c212a; --border: #2a303b;
+    --text: #e6e9ef; --muted: #8b93a1; --accent: #3b82f6;
+    --ok: #34d399; --ok-bg: #0f2e25; --warn: #fbbf24; --warn-bg: #33270b;
+    --bad: #f87171; --bad-bg: #3a1717; --idle: #8b93a1; --idle-bg: #232833;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+header .sub { color: var(--muted); font-size: 12px; }
+header .spacer { flex: 1; }
+main { max-width: 1240px; margin: 0 auto; padding: 22px 24px 60px; }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 10px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+h2 .spacer { flex: 1; }
+.btn { font: inherit; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 6px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.btn:hover:not(:disabled) { background: var(--panel2); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+.btn.danger { color: var(--bad); }
+.btn.sm { padding: 3px 9px; font-size: 13px; }
+.nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+.node { padding: 13px 15px; }
+.node .top { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.node .addr { color: var(--muted); font: 12px var(--mono); margin-top: 2px; }
+.node .stats { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin-top: 10px; font-size: 12.5px; }
+.node .stats span:nth-child(odd) { color: var(--muted); }
+.node .err { color: var(--bad); font-size: 12.5px; margin-top: 10px; }
+.bar { height: 4px; background: var(--panel2); border-radius: 2px; overflow: hidden; margin-top: 4px; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--idle); }
+.dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.dot.off { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-bg); }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+td { padding: 11px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tr:last-child td { border-bottom: none; }
+.svc-name { font-weight: 600; }
+.svc-desc { color: var(--muted); font-size: 12.5px; }
+.cmd { font: 12px var(--mono); color: var(--muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--idle-bg); color: var(--idle); }
+.badge.active { background: var(--ok-bg); color: var(--ok); }
+.badge.activating, .badge.deactivating, .badge.busy { background: var(--warn-bg); color: var(--warn); }
+.badge.failed, .badge.error { background: var(--bad-bg); color: var(--bad); }
+.meta { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+.empty { padding: 34px; text-align: center; color: var(--muted); }
+.toast { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
+.toast div { background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--ok); padding: 10px 14px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.15); max-width: 420px; }
+.toast div.err { border-left-color: var(--bad); }
+dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0; width: min(720px, calc(100vw - 32px)); box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+dialog::backdrop { background: rgba(10,12,16,.55); }
+dialog .hd { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+dialog .hd h3 { margin: 0; font-size: 15px; flex: 1; }
+dialog .bd { padding: 16px 18px; }
+dialog .ft { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 18px; border-top: 1px solid var(--border); }
+dialog.logs { width: min(1100px, calc(100vw - 32px)); }
+pre.log { margin: 0; height: min(65vh, 640px); overflow: auto; padding: 14px 18px; font: 12px/1.5 var(--mono); background: var(--panel2); white-space: pre-wrap; word-break: break-all; }
+label { display: block; font-size: 12.5px; font-weight: 600; margin: 12px 0 5px; }
+label:first-child { margin-top: 0; }
+label small { font-weight: 400; color: var(--muted); }
+input, select, textarea { width: 100%; font: inherit; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); }
+textarea { font: 12.5px/1.5 var(--mono); resize: vertical; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.formerr { color: var(--bad); font-size: 13px; margin-top: 10px; min-height: 1em; }
+.pill { font: 11.5px var(--mono); color: var(--muted); background: var(--panel2); padding: 2px 7px; border-radius: 5px; }
+.live { display: inline-flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.live input { width: auto; }
+@media (max-width: 760px) {
+  header, main { padding-left: 16px; padding-right: 16px; }
+  .hide-sm { display: none; }
+  td, th { padding: 9px 10px; }
+  .row2 { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header>
+  <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="5" fill="#3b82f6"/><circle cx="5" cy="8" r="3" fill="#10b981"/><circle cx="27" cy="8" r="3" fill="#10b981"/><circle cx="16" cy="28" r="3" fill="#10b981"/><path d="M7 9l6 5M25 9l-6 5M16 21v4" stroke="#94a3b8" stroke-width="2"/></svg>
+  <div><h1>Service Hub</h1><div class="sub" id="sub">connecting…</div></div>
+  <div class="spacer"></div>
+  <button class="btn" id="refresh" title="Refresh now">Refresh</button>
+</header>
+<main>
+  <h2>Nodes</h2>
+  <div class="nodes" id="nodes"></div>
+  <h2>Services <span class="spacer"></span><button class="btn primary sm" id="new">New service</button></h2>
+  <div class="card"><table>
+    <thead><tr><th>Service</th><th>Node</th><th>State</th><th class="hide-sm">Command</th><th></th></tr></thead>
+    <tbody id="svcs"></tbody>
+  </table></div>
+</main>
+
+<dialog id="edit">
+  <form method="dialog" id="editform">
+    <div class="hd"><h3 id="edittitle">New service</h3></div>
+    <div class="bd">
+      <div class="row2">
+        <div><label>Name <small>→ &lt;prefix&gt;&lt;name&gt;.service on the node</small></label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
+        <div><label>Node</label><select name="node" required></select></div>
+      </div>
+      <label>Description <small>optional</small></label><input name="description" placeholder="what it does">
+      <label>Command <small>run directly, not through a shell; quotes work as in sh</small></label>
+      <textarea name="cmd" rows="4" required placeholder="/usr/bin/python3 -m http.server 8000"></textarea>
+      <div class="row2">
+        <div><label>Working directory <small>empty: hub default, else user's home</small></label><input name="workdir"></div>
+        <div><label>Run as user <small>empty: hub default</small></label><input name="user"></div>
+      </div>
+      <div class="row2">
+        <div><label>Extra groups <small>space separated; empty: hub default</small></label><input name="groups"></div>
+        <div></div>
+      </div>
+      <label>Environment <small>KEY=value, one per line</small></label><textarea name="env" rows="2"></textarea>
+      <label>systemd properties <small>Key=value, one per line (e.g. MemoryMax=8G)</small></label><textarea name="properties" rows="2"></textarea>
+      <div class="formerr" id="editerr"></div>
+    </div>
+    <div class="ft">
+      <button type="button" class="btn danger" id="del" style="margin-right:auto">Delete</button>
+      <button type="button" class="btn" value="cancel" onclick="this.closest('dialog').close()">Cancel</button>
+      <button type="submit" class="btn primary" id="save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="logs" class="logs">
+  <div class="hd"><h3 id="logtitle">Logs</h3>
+    <label class="live"><input type="checkbox" id="follow" checked> follow</label>
+    <select id="loglines" style="width:auto"><option>100</option><option selected>300</option><option>1000</option><option>5000</option></select>
+    <button class="btn sm" onclick="this.closest('dialog').close()">Close</button></div>
+  <pre class="log" id="logbody"></pre>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let state = { nodes: [], services: [] };
+const busy = new Set();
+
+function toast(msg, err) {
+  const d = document.createElement('div');
+  if (err) d.className = 'err';
+  d.textContent = msg;
+  $('#toast').append(d);
+  setTimeout(() => d.remove(), err ? 8000 : 3500);
+}
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('json') ? await r.json() : await r.text();
+  if (!r.ok || (data && data.ok === false)) throw new Error((data && data.error) || `${r.status} ${r.statusText}`);
+  return data;
+}
+
+const fmtBytes = (b) => { if (!b) return '–'; const u = ['B','KB','MB','GB','TB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return b.toFixed(i > 2 ? 1 : 0) + ' ' + u[i]; };
+const fmtDur = (s) => { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; };
+function since(ts) {
+  if (!ts) return '';
+  const t = Date.parse(ts.replace(/^\w+ /, '').replace(/ (\w+)$/, ''));
+  return isNaN(t) ? ts : 'up ' + fmtDur((Date.now() - t) / 1000);
+}
+
+function renderNodes() {
+  const el = $('#nodes');
+  if (!state.nodes.length) { el.innerHTML = `<div class="card empty" style="grid-column:1/-1">No nodes yet. Install an agent and add it under "nodes" in the hub config.</div>`; return; }
+  el.innerHTML = state.nodes.map(n => {
+    const i = n.info;
+    const memPct = i ? Math.round((1 - i.memAvail / i.memTotal) * 100) : 0;
+    return `<div class="card node">
+      <div class="top"><span class="dot ${n.online ? 'on' : 'off'}"></span>${esc(n.name)}
+        ${i ? `<span class="pill" style="margin-left:auto">${i.running.length} running</span>` : ''}</div>
+      <div class="addr">${esc(n.addr)}</div>
+      ${i ? `<div class="stats">
+          <span>load</span><span>${i.load.map(x => x.toFixed(2)).join(' ')} <span style="color:var(--muted)">/ ${i.cpus} cpu</span></span>
+          <span>memory</span><span>${fmtBytes(i.memTotal - i.memAvail)} / ${fmtBytes(i.memTotal)}<div class="bar"><i style="width:${memPct}%"></i></div></span>
+          <span>uptime</span><span>${fmtDur(i.uptimeSec)}</span>
+          <span>agent</span><span>v${esc(i.version)}</span>
+        </div>` : `<div class="err">${esc(n.error || 'offline')}</div>`}
+    </div>`;
+  }).join('');
+}
+
+function renderServices() {
+  const el = $('#svcs');
+  if (!state.services.length) { el.innerHTML = `<tr><td colspan="5" class="empty">No services yet. Click <b>New service</b> to add one.</td></tr>`; return; }
+  el.innerHTML = state.services.map(s => {
+    const st = s.status;
+    const b = busy.has(s.name);
+    let badge, cls, meta = '';
+    if (b) { badge = 'working…'; cls = 'busy'; }
+    else if (!st) { badge = s.error ? 'unknown' : '–'; cls = 'error'; meta = esc(s.error || ''); }
+    else {
+      badge = st.state === 'active' ? 'running' : st.state === 'inactive' ? 'stopped' : st.state;
+      cls = st.state;
+      if (st.state === 'active') meta = [st.pid && `pid ${st.pid}`, since(st.since), st.memBytes && fmtBytes(st.memBytes), st.restarts && `${st.restarts} restarts`].filter(Boolean).join(' · ');
+      else if (st.state === 'failed') meta = `result: ${esc(st.result)}`;
+      if (st.unitFile && !st.transient) meta = 'has a unit file on the node; not managed';
+    }
+    const running = st && ['active', 'activating', 'reloading'].includes(st.state);
+    const reachable = !!st && !b;
+    return `<tr>
+      <td><div class="svc-name">${esc(s.name)}</div>${s.description ? `<div class="svc-desc">${esc(s.description)}</div>` : ''}</td>
+      <td><span class="pill">${esc(s.node)}</span></td>
+      <td><span class="badge ${cls}">${badge}</span>${meta ? `<div class="meta">${meta}</div>` : ''}</td>
+      <td class="hide-sm"><div class="cmd" title="${esc(s.cmd)}">${esc(s.cmd)}</div></td>
+      <td><div class="actions">
+        ${running
+          ? `<button class="btn sm" data-act="restart" data-n="${esc(s.name)}" ${reachable ? '' : 'disabled'}>Restart</button>
+             <button class="btn sm danger" data-act="stop" data-n="${esc(s.name)}" ${reachable ? '' : 'disabled'}>Stop</button>`
+          : `<button class="btn sm primary" data-act="start" data-n="${esc(s.name)}" ${reachable ? '' : 'disabled'}>Start</button>`}
+        <button class="btn sm" data-act="logs" data-n="${esc(s.name)}" ${st ? '' : 'disabled'}>Logs</button>
+        <button class="btn sm" data-act="edit" data-n="${esc(s.name)}">Edit</button>
+      </div></td></tr>`;
+  }).join('');
+}
+
+let loading = false;
+async function refresh() {
+  if (loading) return;
+  loading = true;
+  try {
+    state = await api('GET', '/api/state');
+    const on = state.nodes.filter(n => n.online).length;
+    const run = state.services.filter(s => s.status?.state === 'active').length;
+    $('#sub').textContent = `${on}/${state.nodes.length} nodes online · ${run}/${state.services.length} services running`;
+    renderNodes(); renderServices();
+  } catch (e) { $('#sub').textContent = 'hub unreachable: ' + e.message; }
+  finally { loading = false; }
+}
+
+async function action(name, act) {
+  busy.add(name); renderServices();
+  try {
+    const r = await api('POST', `/api/services/${name}/${act}`);
+    toast(r.already ? `${name} is already running` : `${name}: ${act} ok`);
+  } catch (e) { toast(`${name}: ${act} failed: ${e.message}`, true); }
+  busy.delete(name);
+  await refresh();
+}
+
+// ---- logs ----
+let logName = null, logTimer = null;
+async function loadLogs() {
+  if (!logName) return;
+  const pre = $('#logbody');
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  try { pre.textContent = (await api('GET', `/api/services/${logName}/logs?lines=${$('#loglines').value}`)) || '(no log entries)'; }
+  catch (e) { pre.textContent = 'error: ' + e.message; }
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+function openLogs(name) {
+  logName = name;
+  $('#logtitle').textContent = `Logs · ${state.services.find(s => s.name === name)?.status?.unit || name}`;
+  $('#logbody').textContent = 'loading…';
+  $('#logs').showModal();
+  loadLogs().then(() => { const p = $('#logbody'); p.scrollTop = p.scrollHeight; });
+  clearInterval(logTimer);
+  logTimer = setInterval(() => $('#follow').checked && loadLogs(), 2000);
+}
+$('#logs').addEventListener('close', () => { clearInterval(logTimer); logName = null; });
+$('#loglines').onchange = loadLogs;
+
+// ---- edit ----
+let editing = null;
+const kvToText = (o) => Object.entries(o || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+function textToKv(t) {
+  const o = {};
+  for (const line of t.split('\n').map(l => l.trim()).filter(Boolean)) {
+    const i = line.indexOf('=');
+    if (i < 1) throw new Error(`bad line "${line}" (expected KEY=value)`);
+    o[line.slice(0, i).trim()] = line.slice(i + 1);
+  }
+  return Object.keys(o).length ? o : undefined;
+}
+function openEdit(name) {
+  const f = $('#editform');
+  const s = state.services.find(x => x.name === name) || {};
+  editing = name || null;
+  f.node.innerHTML = state.nodes.map(n => `<option value="${esc(n.name)}">${esc(n.name)}${n.online ? '' : ' (offline)'}</option>`).join('');
+  f.name.value = name || ''; f.name.disabled = !!name;
+  f.node.value = s.node || state.nodes[0]?.name || '';
+  f.description.value = s.description || '';
+  f.cmd.value = s.cmd || '';
+  f.workdir.value = s.workdir || ''; f.user.value = s.user || ''; f.groups.value = s.groups || '';
+  f.env.value = kvToText(s.env); f.properties.value = kvToText(s.properties);
+  $('#edittitle').textContent = name ? `Edit ${name}` : 'New service';
+  $('#del').style.display = name ? '' : 'none';
+  $('#editerr').textContent = '';
+  $('#edit').showModal();
+}
+$('#editform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const name = f.name.value.trim();
+    const body = {
+      node: f.node.value, description: f.description.value.trim() || undefined,
+      cmd: f.cmd.value.trim().replace(/\s*\\?\n\s*/g, ' '),
+      workdir: f.workdir.value.trim() || undefined, user: f.user.value.trim() || undefined,
+      groups: f.groups.value.trim() || undefined,
+      env: textToKv(f.env.value), properties: textToKv(f.properties.value),
+    };
+    await api('PUT', `/api/services/${name}`, body);
+    $('#edit').close();
+    const s = state.services.find(x => x.name === name);
+    toast(editing && s?.status?.state === 'active' ? `${name} saved; restart it to apply` : `${name} saved`);
+    refresh();
+  } catch (e) { $('#editerr').textContent = e.message; }
+});
+$('#del').onclick = async () => {
+  if (!editing || !confirm(`Delete service "${editing}" from the hub config?`)) return;
+  try { await api('DELETE', `/api/services/${editing}`); $('#edit').close(); toast(`${editing} deleted`); refresh(); }
+  catch (e) { $('#editerr').textContent = e.message; }
+};
+
+// ---- wiring ----
+$('#svcs').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-act]');
+  if (!b) return;
+  const { act, n } = b.dataset;
+  if (act === 'logs') openLogs(n);
+  else if (act === 'edit') openEdit(n);
+  else if (act === 'stop' && !confirm(`Stop ${n}?`)) return;
+  else action(n, act);
+});
+$('#new').onclick = () => openEdit(null);
+$('#refresh').onclick = refresh;
+refresh();
+setInterval(() => { if (!document.hidden && !$('#edit').open) refresh(); }, 4000);
+</script>
+</body>
+</html>
