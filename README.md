@@ -38,7 +38,10 @@ refuses names that already belong to a real unit file.
 **Web UI password.** A fresh hub has no password and is open to anyone who can
 reach it; the UI shows a banner until you set one (do that right after
 installing). After that, the UI asks you to log in (30-day session cookie),
-and API clients can use HTTP basic auth with the password and any username.
+and API clients can use HTTP basic auth with the password and any username,
+or better, an **API key** created in the UI (`Authorization: Bearer shk_…`;
+only its hash is stored, revoke it any time; keys cannot manage keys or the
+password).
 The password is stored as a PBKDF2-SHA256 hash in `auth.json` next to the
 config; changing it logs out every other session. Forgot it? Delete
 `auth.json` and restart the hub, then set a new one.
@@ -142,6 +145,7 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
 | `GET /api/hub` | version and hub public key |
 | `GET /api/auth` | `{passwordSet, loggedIn}` |
 | `POST /api/auth/login` / `logout` | `{"password": "…"}` → session cookie |
+| `GET /api/keys`, `POST /api/keys` `{"name"}`, `DELETE /api/keys/{id}` | API keys (session or password only; a new key is returned once) |
 | `POST /api/auth/password` | `{"current": "…", "new": "…"}` (no `current` needed while none is set) |
 
 ```sh

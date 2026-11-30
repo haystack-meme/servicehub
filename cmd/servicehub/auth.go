@@ -39,13 +39,26 @@ type authFile struct {
 	Salt   string `json:"salt"`
 	Iter   int    `json:"iter"`
 	Hash   string `json:"hash"`
-	Secret string `json:"secret"` // HMAC key for session cookies
+	Secret string   `json:"secret"` // HMAC key for session cookies
+	Keys   []apiKey `json:"keys,omitempty"`
+}
+
+// apiKey: a bearer token for scripts. Only its SHA-256 is stored (keys are
+// 256-bit random, so a fast hash is fine).
+type apiKey struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Hint     string    `json:"hint"` // first characters, to recognise it in the list
+	Hash     string    `json:"hash"`
+	Created  time.Time `json:"created"`
+	LastUsed time.Time `json:"lastUsed,omitzero"`
 }
 
 type Auth struct {
 	path string
 	mu   sync.RWMutex
 	a    *authFile // nil = no password set
+	pending []apiKey // keys while no password is set
 
 	failMu sync.Mutex
 	fails  map[string][]time.Time // per-IP failed logins
@@ -64,7 +77,11 @@ func loadAuth(path string) (*Auth, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return nil, fmt.Errorf("%s: %v", path, err)
 	}
-	au.a = &f
+	if f.Hash == "" {
+		au.pending = f.Keys
+	} else {
+		au.a = &f
+	}
 	return au, nil
 }
 
@@ -95,20 +112,69 @@ func (au *Auth) setPassword(pw string) error {
 	if err != nil {
 		return err
 	}
+	au.mu.Lock()
+	defer au.mu.Unlock()
 	f := &authFile{Salt: base64.StdEncoding.EncodeToString(salt), Iter: pbkdf2Iter,
 		Hash: base64.StdEncoding.EncodeToString(h), Secret: base64.StdEncoding.EncodeToString(secret)}
+	if au.a != nil {
+		f.Keys = au.a.Keys
+	} else {
+		f.Keys = au.pending // keys created before any password was set
+	}
+	if err := au.writeLocked(f); err != nil {
+		return err
+	}
+	au.a = f
+	return nil
+}
+
+// writeLocked persists f; caller holds au.mu.
+func (au *Auth) writeLocked(f *authFile) error {
 	b, _ := json.MarshalIndent(f, "", "  ")
 	tmp := au.path + ".tmp"
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, au.path); err != nil {
-		return err
+	return os.Rename(tmp, au.path)
+}
+
+// keys returns the key list (from the file, or held until a password exists).
+func (au *Auth) keysLocked() *[]apiKey {
+	if au.a != nil {
+		return &au.a.Keys
 	}
+	return &au.pending
+}
+
+func (au *Auth) saveKeysLocked() error {
+	if au.a != nil {
+		return au.writeLocked(au.a)
+	}
+	return au.writeLocked(&authFile{Keys: au.pending})
+}
+
+// keyFromRequest checks an "Authorization: Bearer shk_..." header.
+func (au *Auth) keyFromRequest(r *http.Request) bool {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || !strings.HasPrefix(tok, "shk_") {
+		return false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	h := base64.StdEncoding.EncodeToString(sum[:])
 	au.mu.Lock()
-	au.a = f
-	au.mu.Unlock()
-	return nil
+	defer au.mu.Unlock()
+	keys := au.keysLocked()
+	for i := range *keys {
+		k := &(*keys)[i]
+		if subtle.ConstantTimeCompare([]byte(k.Hash), []byte(h)) == 1 {
+			if time.Since(k.LastUsed) > time.Minute { // persist last-used at most once a minute
+				k.LastUsed = time.Now().UTC()
+				au.saveKeysLocked()
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (au *Auth) sign(exp int64) string {
@@ -191,11 +257,12 @@ func (au *Auth) middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !au.authorized(r) {
-			writeJSON(w, 401, map[string]any{"ok": false, "error": "login required", "login": true})
+		// API keys work for everything except managing keys.
+		if au.authorized(r) || (!strings.HasPrefix(r.URL.Path, "/api/keys") && au.keyFromRequest(r)) {
+			next.ServeHTTP(w, r)
 			return
 		}
-		next.ServeHTTP(w, r)
+		writeJSON(w, 401, map[string]any{"ok": false, "error": "login required", "login": true})
 	})
 }
 
@@ -226,6 +293,64 @@ func (au *Auth) register(mux *http.ServeMux) {
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("GET /api/keys", func(w http.ResponseWriter, r *http.Request) {
+		au.mu.RLock()
+		defer au.mu.RUnlock()
+		out := []map[string]any{}
+		for _, k := range *au.keysLocked() {
+			m := map[string]any{"id": k.ID, "name": k.Name, "hint": k.Hint, "created": k.Created}
+			if !k.LastUsed.IsZero() {
+				m["lastUsed"] = k.LastUsed
+			}
+			out = append(out, m)
+		}
+		writeJSON(w, 200, out)
+	})
+	mux.HandleFunc("POST /api/keys", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Name string }
+		json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
+		body.Name = strings.TrimSpace(body.Name)
+		if body.Name == "" || len(body.Name) > 64 {
+			writeJSON(w, 400, errBody(errors.New("give the key a name (up to 64 characters)")))
+			return
+		}
+		raw, id := make([]byte, 32), make([]byte, 6)
+		rand.Read(raw)
+		rand.Read(id)
+		tok := "shk_" + base64.RawURLEncoding.EncodeToString(raw)
+		sum := sha256.Sum256([]byte(tok))
+		k := apiKey{ID: base64.RawURLEncoding.EncodeToString(id), Name: body.Name, Hint: tok[:10],
+			Hash: base64.StdEncoding.EncodeToString(sum[:]), Created: time.Now().UTC()}
+		au.mu.Lock()
+		keys := au.keysLocked()
+		*keys = append(*keys, k)
+		err := au.saveKeysLocked()
+		au.mu.Unlock()
+		if err != nil {
+			writeJSON(w, 500, errBody(err))
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "id": k.ID, "name": k.Name, "key": tok})
+	})
+	mux.HandleFunc("DELETE /api/keys/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		au.mu.Lock()
+		defer au.mu.Unlock()
+		keys := au.keysLocked()
+		for i, k := range *keys {
+			if k.ID == id {
+				*keys = append((*keys)[:i], (*keys)[i+1:]...)
+				if err := au.saveKeysLocked(); err != nil {
+					writeJSON(w, 500, errBody(err))
+					return
+				}
+				writeJSON(w, 200, map[string]bool{"ok": true})
+				return
+			}
+		}
+		writeJSON(w, 404, errBody(errors.New("no such key")))
+	})
+
 	// Set the first password (open while none is set) or change it (needs a
 	// valid session/basic auth and the current password).
 	mux.HandleFunc("POST /api/auth/password", func(w http.ResponseWriter, r *http.Request) {

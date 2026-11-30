@@ -111,6 +111,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
   <div><h1>Service Hub</h1><div class="sub" id="sub">connecting…</div></div>
   <div class="spacer"></div>
   <button class="btn" id="refresh" title="Refresh now">Refresh</button>
+  <button class="btn" id="keysbtn">API keys</button>
   <button class="btn hidden" id="pwbtn">Change password</button>
   <button class="btn hidden" id="logout">Log out</button>
 </header>
@@ -186,6 +187,20 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
       <button type="submit" class="btn primary">Save password</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="keys">
+  <div class="hd"><h3>API keys</h3><button class="btn sm" onclick="this.closest('dialog').close()">Close</button></div>
+  <div class="bd">
+    <p class="meta" style="margin:0 0 12px">For scripts: <code>curl -H "Authorization: Bearer shk_…" http://hub:8700/api/…</code>. Keys can use the whole API except managing keys and the password.</p>
+    <form id="keyform" style="display:flex;gap:8px"><input name="name" placeholder="Key name, e.g. home-assistant" maxlength="64" required><button class="btn primary" type="submit">Create key</button></form>
+    <div id="newkey" class="hidden" style="margin-top:12px;padding:12px;border-radius:8px;background:var(--ok-bg)">
+      <div style="font-weight:600;color:var(--ok);margin-bottom:6px">Copy this key now. It will not be shown again.</div>
+      <div style="display:flex;gap:8px"><input id="newkeyval" readonly style="font-family:var(--mono)"><button class="btn" id="copykey" type="button">Copy</button></div>
+    </div>
+    <div class="formerr" id="keyerr"></div>
+    <table style="margin-top:6px"><thead><tr><th>Name</th><th>Key</th><th class="hide-sm">Created</th><th>Last used</th><th></th></tr></thead><tbody id="keylist"></tbody></table>
+  </div>
 </dialog>
 
 <div class="toast" id="toast"></div>
@@ -381,6 +396,7 @@ async function loadAuth() {
   $('#nopw').classList.toggle('hidden', auth.passwordSet);
   $('#pwbtn').classList.toggle('hidden', !auth.passwordSet || !auth.loggedIn);
   $('#logout').classList.toggle('hidden', !auth.passwordSet || !auth.loggedIn);
+  $('#keysbtn').classList.toggle('hidden', !auth.loggedIn);
   if (auth.passwordSet && !auth.loggedIn) showLogin();
 }
 function showLogin() {
@@ -419,6 +435,39 @@ $('#pwform').addEventListener('submit', async (ev) => {
     loadAuth();
   } catch (e) { $('#pwerr').textContent = e.message; }
 });
+// ---- API keys ----
+const fmtDate = (d) => d ? new Date(d).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'never';
+async function loadKeys() {
+  try {
+    const ks = await api('GET', '/api/keys');
+    $('#keylist').innerHTML = ks.length ? ks.map(k => `<tr><td>${esc(k.name)}</td><td><span class="pill">${esc(k.hint)}…</span></td>
+      <td class="hide-sm">${fmtDate(k.created)}</td><td>${fmtDate(k.lastUsed)}</td>
+      <td><div class="actions"><button class="btn sm danger" data-revoke="${esc(k.id)}" data-name="${esc(k.name)}">Revoke</button></div></td></tr>`).join('')
+      : `<tr><td colspan="5" class="empty">No API keys yet.</td></tr>`;
+  } catch (e) { $('#keyerr').textContent = e.message; }
+}
+$('#keysbtn').onclick = () => { $('#newkey').classList.add('hidden'); $('#keyerr').textContent = ''; $('#keys').showModal(); loadKeys(); };
+$('#keyform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    const r = await api('POST', '/api/keys', { name: ev.target.name.value });
+    ev.target.reset();
+    $('#newkeyval').value = r.key; $('#newkey').classList.remove('hidden'); $('#newkeyval').select();
+    loadKeys();
+  } catch (e) { $('#keyerr').textContent = e.message; }
+});
+$('#copykey').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#newkeyval').value); toast('Key copied'); }
+  catch { $('#newkeyval').select(); document.execCommand('copy'); toast('Key copied'); }
+};
+$('#keylist').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('button[data-revoke]');
+  if (!b || !confirm(`Revoke API key "${b.dataset.name}"? Scripts using it will stop working.`)) return;
+  try { await api('DELETE', `/api/keys/${b.dataset.revoke}`); toast(`Revoked ${b.dataset.name}`); loadKeys(); }
+  catch (e) { $('#keyerr').textContent = e.message; }
+});
+$('#keys').addEventListener('close', () => { $('#newkeyval').value = ''; });
+
 $('#setpw').onclick = openPw;
 $('#pwbtn').onclick = openPw;
 $('#logout').onclick = async () => { await api('POST', '/api/auth/logout'); await loadAuth(); };
