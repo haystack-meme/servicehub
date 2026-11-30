@@ -135,13 +135,68 @@ UI edits the same file.
 ## Tests
 
 `test/integration/run.sh` starts a hub and three systemd nodes in Docker and
-runs ~50 end-to-end checks: HTTPS and redirect, auth and API keys, start/stop/restart/logs,
+runs ~70 end-to-end checks: HTTPS and redirect, readiness and stop checks (slow starts, crashes, SIGTERM-ignoring processes with children, agent restarts), auth and API keys, start/stop/restart/logs,
 quoting, env and properties, crash handling, refusing real unit files,
 parallel starts, node reboots and outages, and key pinning in both directions.
 
 ```sh
 make && test/integration/run.sh     # needs Docker; cleans up after itself
 ```
+
+## Readiness and stop checks
+
+"The process is running" is not the same as "the service works" (a model
+server may need minutes to load), so each service can define when it is
+**fully started** and when it is **fully stopped**:
+
+```json
+"llama": {
+  "node": "gpu-box",
+  "cmd": "llama-server -m /models/model.gguf --port 8081",
+  "ready":   { "http": ":8081/health", "timeout": 600 },
+  "stopped": { "tcp": 8081 }
+}
+```
+
+A check is one of:
+
+| | ready = | stopped = |
+|---|---|---|
+| `"http": ":8081/health"` (or a full URL) | answers 2xx/3xx | does not answer |
+| `"tcp": 8081` | port accepts connections | port closed |
+| `"cmd": "shell snippet"` | exit 0 | exit 0 |
+
+plus optional `timeout` (seconds; default 120 for ready, 30 for stopped) and
+`interval` (default 1). Checks run **on the node, by the agent** (`:port`
+means 127.0.0.1 there), so the network between hub and node can't affect them.
+Scripts run as the service's user with a 10 s limit.
+
+**Started.** After a start the service is `starting` until the ready check
+passes, then `ready`. The agent keeps checking: 3 failures in a row make it
+`unhealthy`, and if systemd restarts a crashed process it goes back to
+`starting`. Not ready within the timeout: `timeout` (it still turns `ready`
+if the check passes later). Without a ready check, "running" counts as ready.
+Check definitions live in `/run/servicehub/` on the node, so an agent restart
+resumes them and a reboot clears them along with the services.
+
+**Stopped.** A stop goes through `systemctl stop`, which returns only when
+*every* process in the service's cgroup has exited, including children and
+daemonized forks; anything still alive after `TimeoutStopSec` (default 30 s)
+gets SIGKILL. So "stopped" always means no process of the service remains.
+The optional `stopped` check is an extra condition on top (port released,
+GPU memory freed, a lock file gone, …); stop reports failure if it doesn't
+pass within its timeout.
+
+**Waiting from scripts.**
+
+```sh
+curl -k -X POST "https://hub:8700/api/services/llama/start?wait=1"        # returns when ready (or failed)
+curl -k "https://hub:8700/api/services/llama/wait?for=ready&timeout=600"
+curl -k "https://hub:8700/api/services/llama/wait?for=stopped&timeout=60"
+```
+
+All return `{"ok": true|false, "error": "…", "status": {…, "health": "ready"}}`.
+Waiting fails early if the service stops, or crashes 3 times while waiting.
 
 ## Command reference
 
@@ -160,7 +215,8 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
 | | |
 |---|---|
 | `GET /api/state` | nodes (online, load, memory, uptime) and services with live state |
-| `POST /api/services/{name}/start\|stop\|restart` | |
+| `POST /api/services/{name}/start\|stop\|restart[?wait=1]` | `wait=1`: return once ready |
+| `GET /api/services/{name}/wait?for=ready\|stopped&timeout=300` | block until ready / fully stopped |
 | `GET /api/services/{name}/logs?lines=300` | journal output (text) |
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |

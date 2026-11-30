@@ -96,11 +96,14 @@ func runServer(addr string, port int, keyPath, hubPub string) {
 			writeJSON(w, 500, proto.Result{Error: err.Error()})
 			return
 		}
+		applyHealth(n, st)
 		writeJSON(w, 200, st)
 	}))
 	mux.HandleFunc("POST /v1/units/{name}/start", withName(handleStart))
 	mux.HandleFunc("POST /v1/units/{name}/stop", withName(handleStop))
 	mux.HandleFunc("GET /v1/units/{name}/logs", withName(handleLogs))
+	mux.HandleFunc("GET /v1/units/{name}/wait", withName(handleWait))
+	resumeMonitors()
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(addr, strconv.Itoa(port)),
@@ -120,7 +123,7 @@ func run(ctx context.Context, argv ...string) (string, string, error) {
 	if os.Geteuid() != 0 && (argv[0] == "systemd-run" || argv[0] == "systemctl" && argv[1] != "show") {
 		argv = append([]string{"sudo", "-n"}, argv...)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute) // stop may take TimeoutStopSec
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var out, errb strings.Builder
@@ -170,6 +173,14 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 		writeJSON(w, 400, proto.Result{Error: "body must be a spec with non-empty cmd"})
 		return
 	}
+	for _, c := range []*proto.Check{spec.Ready, spec.Stopped} {
+		if c != nil {
+			if err := c.Validate(); err != nil {
+				writeJSON(w, 400, proto.Result{Error: err.Error()})
+				return
+			}
+		}
+	}
 	defer lock(name)()
 	ctx := r.Context()
 	st, err := status(ctx, name)
@@ -178,6 +189,7 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 		return
 	}
 	if st.State == "active" || st.State == "activating" || st.State == "reloading" {
+		applyHealth(name, st)
 		writeJSON(w, 200, proto.Result{OK: true, Already: true, Status: st})
 		return
 	}
@@ -215,10 +227,17 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	argv = append(argv, "--")
 	argv = append(argv, spec.Cmd...)
+	meta := unitMeta{Ready: spec.Ready, Stopped: spec.Stopped, User: user, Workdir: spec.Workdir}
+	if err := saveMeta(name, meta); err != nil {
+		writeJSON(w, 500, proto.Result{Error: "saving check settings: " + err.Error()})
+		return
+	}
 	if _, serr, err := run(ctx, argv...); err != nil {
+		os.Remove(metaPath(name))
 		writeJSON(w, 502, proto.Result{Error: fmt.Sprintf("systemd-run: %v: %s", err, serr)})
 		return
 	}
+	startMonitor(name, meta)
 	log.Printf("started %s: %q", unitOf(name), spec.Cmd)
 	// systemd-run succeeds as soon as the unit is queued; catch services that
 	// die right away (bad user, missing binary, crash on startup).
@@ -235,6 +254,7 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 			return
 		}
 	}
+	applyHealth(name, st)
 	writeJSON(w, 200, proto.Result{OK: true, Status: st})
 }
 
@@ -246,12 +266,22 @@ func handleStop(w http.ResponseWriter, r *http.Request, name string) {
 		writeJSON(w, 409, proto.Result{Error: st.UnitFile + " is a real unit file; not managed by Service Hub", Status: st})
 		return
 	}
+	meta, _ := loadMeta(name)
+	stopMonitor(name)
+	// systemctl stop returns only after every process in the unit's cgroup
+	// has exited (SIGKILL after TimeoutStopSec).
 	if _, serr, err := run(ctx, "systemctl", "stop", unitOf(name)); err != nil && !strings.Contains(serr, "not loaded") {
 		writeJSON(w, 502, proto.Result{Error: fmt.Sprintf("systemctl stop: %v: %s", err, serr)})
 		return
 	}
 	run(ctx, "systemctl", "reset-failed", unitOf(name))
 	log.Printf("stopped %s", unitOf(name))
+	if err := waitStopped(ctx, name, meta); err != nil {
+		st, _ = status(ctx, name)
+		writeJSON(w, 200, proto.Result{Error: err.Error(), Status: st})
+		return
+	}
+	os.Remove(metaPath(name))
 	st, _ = status(ctx, name)
 	writeJSON(w, 200, proto.Result{OK: true, Status: st})
 }

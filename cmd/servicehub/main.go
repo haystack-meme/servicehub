@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,6 +47,18 @@ type Service struct {
 	Groups      string            `json:"groups,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Properties  map[string]string `json:"properties,omitempty"`
+	Ready       *proto.Check      `json:"ready,omitempty"`   // fully started when this passes
+	Stopped     *proto.Check      `json:"stopped,omitempty"` // fully stopped when this passes
+}
+
+func checkSecs(c *proto.Check, def int) int {
+	if c == nil {
+		return 0
+	}
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return def
 }
 
 // Defaults apply to every service unless the service sets its own value
@@ -142,6 +155,7 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	})
 	mux.HandleFunc("POST /api/services/{name}/{action}", h.apiAction)
 	mux.HandleFunc("GET /api/services/{name}/logs", h.apiLogs)
+	mux.HandleFunc("GET /api/services/{name}/wait", h.apiWait)
 	mux.HandleFunc("PUT /api/services/{name}", h.apiPut)
 	mux.HandleFunc("DELETE /api/services/{name}", h.apiDelete)
 	sub, _ := fs.Sub(webFS, "web")
@@ -219,6 +233,16 @@ func (h *Hub) validate(c *Config, name string, s Service) error {
 	if s.URL != "" {
 		if _, err := serviceLink(s.URL, "x"); err != nil {
 			return err
+		}
+	}
+	if s.Ready != nil {
+		if err := s.Ready.Validate(); err != nil {
+			return fmt.Errorf("ready %v", err)
+		}
+	}
+	if s.Stopped != nil {
+		if err := s.Stopped.Validate(); err != nil {
+			return fmt.Errorf("stopped %v", err)
 		}
 	}
 	if !proto.NameRE.MatchString(name) {
@@ -423,7 +447,14 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 	m.(*sync.Mutex).Lock()
 	defer m.(*sync.Mutex).Unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	// ?wait=1: start/restart return only once the service is ready.
+	wait := r.URL.Query().Get("wait") == "1" || r.URL.Query().Get("wait") == "true"
+	readySecs := checkSecs(s.Ready, 120)
+	budget := 16*time.Minute + time.Duration(checkSecs(s.Stopped, 30))*time.Second
+	if wait {
+		budget += time.Duration(readySecs+30) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	var res proto.Result
 	do := func(act string) (int, error) {
@@ -431,7 +462,8 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 		if act == "start" {
 			argv, _ := splitArgs(s.Cmd)
 			body = proto.Spec{Cmd: argv, Workdir: def(s.Workdir, c.Defaults.Workdir), User: def(s.User, c.Defaults.User),
-				Groups: def(s.Groups, c.Defaults.Groups), Env: merge(c.Defaults.Env, s.Env), Properties: merge(c.Defaults.Properties, s.Properties)}
+				Groups: def(s.Groups, c.Defaults.Groups), Env: merge(c.Defaults.Env, s.Env), Properties: merge(c.Defaults.Properties, s.Properties),
+				Ready: s.Ready, Stopped: s.Stopped}
 		}
 		res = proto.Result{}
 		_, code, err := h.call(ctx, n, "POST", "/v1/units/"+name+"/"+act, body, &res)
@@ -446,11 +478,38 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 	} else {
 		code, err = do(action)
 	}
+	if err == nil && wait && res.OK && action != "stop" {
+		res = proto.Result{}
+		_, code, err = h.call(ctx, n, "GET", fmt.Sprintf("/v1/units/%s/wait?for=ready&timeout=%d", name, readySecs+15), nil, &res)
+	}
 	if err != nil {
 		writeJSON(w, 502, errBody(err))
 		return
 	}
 	log.Printf("%s %s@%s: ok=%v %s", action, name, s.Node, res.OK, res.Error)
+	writeJSON(w, code, res)
+}
+
+// apiWait: GET /api/services/{name}/wait?for=ready|stopped&timeout=SECONDS
+func (h *Hub) apiWait(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	_, _, n, ok := h.lookup(w, name)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	secs, err := strconv.Atoi(q.Get("timeout"))
+	if err != nil || secs <= 0 || secs > 3600 {
+		secs = 300
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(secs+30)*time.Second)
+	defer cancel()
+	var res proto.Result
+	_, code, err := h.call(ctx, n, "GET", fmt.Sprintf("/v1/units/%s/wait?for=%s&timeout=%d", name, url.QueryEscape(q.Get("for")), secs), nil, &res)
+	if err != nil {
+		writeJSON(w, 502, errBody(err))
+		return
+	}
 	writeJSON(w, code, res)
 }
 

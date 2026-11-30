@@ -119,6 +119,73 @@ for i in $(seq 10); do act par start >/dev/null & done; wait
 check "10 parallel starts -> exactly one process" test "$(on node3 pgrep -c -f 'sleep 300$')" = 1
 check "still active" test "$(state par state)" = active
 
+echo "== readiness and stop checks"
+health(){ state $1 health; }
+now(){ date +%s.%N; }
+put slow '{"node":"node1","cmd":"sh -c \"sleep 3; exec python3 -m http.server 8100\"","ready":{"http":":8100/","timeout":20}}' >/dev/null
+act slow start >/dev/null
+check "starting until ready check passes" test "$(health slow)" = starting
+t0=$(now); r=$(api "$H/api/services/slow/wait?for=ready&timeout=30"); t1=$(now)
+check "wait?for=ready returns when ready" test "$(echo "$r" | jq_ "d['ok'] and d['status']['health']")" = ready
+check "...and not before the service was up (>=2 s)" python3 -c "import sys; sys.exit(not $t1-$t0 >= 2)"
+put slow2 '{"node":"node1","cmd":"sh -c \"sleep 3; exec python3 -m http.server 8101\"","ready":{"http":":8101/"}}' >/dev/null
+t0=$(now); r=$(act slow2 'start?wait=1'); t1=$(now)
+check "start?wait=1 blocks until ready" test "$(echo "$r" | jq_ "d['ok'] and d['status']['health']")" = ready
+check "...which took >=2.5 s" python3 -c "import sys; sys.exit(not $t1-$t0 >= 2.5)"
+check "ready service actually serves" docker exec $P-node1 curl -sf -o /dev/null http://127.0.0.1:8101/
+
+on node2 rm -f /tmp/okflag
+put flag '{"node":"node2","cmd":"sleep 600","ready":{"cmd":"test -f /tmp/okflag && id -un | grep -qx demo"}}' >/dev/null
+act flag start >/dev/null; sleep 2
+check "script check: not ready while it fails" test "$(health flag)" = starting
+on node2 touch /tmp/okflag; sleep 2
+check "script check runs as service user, ready when exit 0" test "$(health flag)" = ready
+on node2 rm /tmp/okflag; sleep 4.5
+check "ready -> unhealthy after 3 failed checks" test "$(health flag)" = unhealthy
+check "check error is reported" test -n "$(state flag checkError)"
+on node2 touch /tmp/okflag; sleep 2
+check "unhealthy -> ready when check passes again" test "$(health flag)" = ready
+on node2 systemctl restart servicehub-agent; sleep 3
+check "agent restart resumes the ready check" test "$(health flag)" = ready
+act flag stop >/dev/null
+
+put never '{"node":"node2","cmd":"sleep 600","ready":{"tcp":8199,"timeout":3}}' >/dev/null
+r=$(act never 'start?wait=1')
+check "never-ready service: start?wait=1 fails" test "$(echo "$r" | jq_ "d['ok']")" = False
+check "...health is timeout" test "$(health never)" = timeout
+act never stop >/dev/null
+
+put crashy '{"node":"node1","cmd":"python3 -m http.server 8102","ready":{"http":":8102/"},"properties":{"RestartSec":"3"}}' >/dev/null
+act crashy 'start?wait=1' >/dev/null
+on node1 kill -9 "$(state crashy pid)"; sleep 1
+check "after a crash: back to starting (not still ready)" test "$(health crashy)" = starting
+check "...and ready again after systemd restarts it" test "$(api "$H/api/services/crashy/wait?for=ready&timeout=20" | jq_ "d['ok']")" = True
+act crashy stop >/dev/null
+put loop '{"node":"node1","cmd":"sh -c \"sleep 0.5; exit 1\"","ready":{"tcp":8105},"properties":{"RestartSec":"1"}}' >/dev/null
+act loop start >/dev/null
+check "wait gives up on a crash-looping service" sh -c "curl -sk ${AUTH[*]@Q} '$H/api/services/loop/wait?for=ready&timeout=30' | grep -q crash-looping"
+act loop stop >/dev/null
+
+put stubborn '{"node":"node2","cmd":"sh -c \"trap \\\"\\\" TERM; sh -c \\\"trap \\\\\\\"\\\\\\\" TERM; exec sleep 1001\\\" & exec sleep 1000\"","properties":{"TimeoutStopSec":"3"}}' >/dev/null
+act stubborn start >/dev/null; sleep 1
+check "stubborn service has 2 processes" test "$(on node2 pgrep -c -f 'sleep 100[01]$')" = 2
+check "stop succeeds on a SIGTERM-ignoring service" test "$(act stubborn stop | jq_ "d['ok']")" = True
+check "...and no process (child included) survives" test "$(on node2 pgrep -c -f 'sleep 100[01]$')" = 0
+
+put portsvc '{"node":"node1","cmd":"python3 -m http.server 8103","ready":{"tcp":8103},"stopped":{"tcp":8103}}' >/dev/null
+act portsvc 'start?wait=1' >/dev/null
+check "stopped check: stop ok once port is closed" test "$(act portsvc stop | jq_ "d['ok']")" = True
+docker exec -d $P-node1 python3 -m http.server 8104
+put held '{"node":"node1","cmd":"sleep 600","stopped":{"tcp":8104,"timeout":2}}' >/dev/null
+act held start >/dev/null
+r=$(act held stop)
+check "stopped check failing -> stop reports it" test "$(echo "$r" | jq_ "d['ok']")" = False
+check "...with the reason" sh -c "echo ${r@Q} | grep -q 'still accepts'"
+on node1 pkill -f 'http.server 8104'
+check "wait?for=stopped ok when stopped" test "$(api "$H/api/services/portsvc/wait?for=stopped&timeout=5" | jq_ "d['ok']")" = True
+check "bad check rejected (two kinds)" test "$(code -X PUT $H/api/services/x -d '{"node":"node1","cmd":"true","ready":{"tcp":1,"http":":1/"}}')" = 400
+for s_ in slow slow2; do act $s_ stop >/dev/null; done
+
 echo "== node outages"
 docker restart $P-node3 >/dev/null; sleep 4
 check "agent back after node reboot" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node3'][0]['online']")" = True

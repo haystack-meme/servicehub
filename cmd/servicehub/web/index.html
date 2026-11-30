@@ -59,6 +59,8 @@ tr:last-child td { border-bottom: none; }
 .svc-name { font-weight: 600; }
 .open { font-size: 12px; font-weight: 600; color: var(--accent); text-decoration: none; margin-left: 6px; padding: 1px 7px; border-radius: 5px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .open:hover { text-decoration: underline; }
+.checkerr { color: var(--warn); font-family: var(--mono); font-size: 11.5px; margin-top: 2px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chk { display: grid; grid-template-columns: 130px 1fr 90px; gap: 8px; }
 .svc-desc { color: var(--muted); font-size: 12.5px; }
 .cmd { font: 12px var(--mono); color: var(--muted); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--idle-bg); color: var(--idle); }
@@ -150,6 +152,12 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
         <div><label>Extra groups <small>space separated; empty: hub default</small></label><input name="groups"></div>
         <div></div>
       </div>
+      <label>Ready check <small>when is it fully started? runs on the node; e.g. http <code>:8080/health</code>, tcp <code>8080</code>, or a script (exit 0 = ready)</small></label>
+      <div class="chk"><select name="readyType"><option value="">none</option><option value="http">HTTP 2xx/3xx</option><option value="tcp">TCP port open</option><option value="cmd">script</option></select>
+        <input name="readyVal" placeholder=":8080/health"><input name="readyTimeout" type="number" min="1" placeholder="120 s" title="timeout in seconds"></div>
+      <label>Stopped check <small>optional, after all processes exited; e.g. tcp port closed, or a script (exit 0 = stopped)</small></label>
+      <div class="chk"><select name="stoppedType"><option value="">none</option><option value="http">HTTP no answer</option><option value="tcp">TCP port closed</option><option value="cmd">script</option></select>
+        <input name="stoppedVal" placeholder="8080"><input name="stoppedTimeout" type="number" min="1" placeholder="30 s" title="timeout in seconds"></div>
       <label>Environment <small>KEY=value, one per line</small></label><textarea name="env" rows="2"></textarea>
       <label>systemd properties <small>Key=value, one per line (e.g. MemoryMax=8G)</small></label><textarea name="properties" rows="2"></textarea>
       <div class="formerr" id="editerr"></div>
@@ -273,7 +281,10 @@ function renderServices() {
     else {
       badge = st.state === 'active' ? 'running' : st.state === 'inactive' ? 'stopped' : st.state;
       cls = st.state;
+      const H = { starting: ['starting', 'activating'], ready: ['ready', 'active'], unhealthy: ['unhealthy', 'failed'], timeout: ['not ready', 'failed'] }[st.health];
+      if (H) [badge, cls] = H;
       if (st.state === 'active') meta = [st.pid && `pid ${st.pid}`, since(st.since), st.memBytes && fmtBytes(st.memBytes), st.restarts && `${st.restarts} restarts`].filter(Boolean).join(' · ');
+      if (st.health && st.health !== 'ready' && st.checkError) meta += `<div class="checkerr">check: ${esc(st.checkError)}</div>`;
       else if (st.state === 'failed') meta = `result: ${esc(st.result)}`;
       if (st.unitFile && !st.transient) meta = 'has a unit file on the node; not managed';
     }
@@ -365,6 +376,11 @@ function openEdit(name) {
   f.cmd.value = s.cmd || '';
   f.workdir.value = s.workdir || ''; f.user.value = s.user || ''; f.groups.value = s.groups || '';
   f.env.value = kvToText(s.env); f.properties.value = kvToText(s.properties);
+  for (const k of ['ready', 'stopped']) {
+    const c = s[k] || {};
+    const t = c.http ? 'http' : c.tcp ? 'tcp' : c.cmd ? 'cmd' : '';
+    f[k + 'Type'].value = t; f[k + 'Val'].value = t ? c[t] : ''; f[k + 'Timeout'].value = c.timeout || '';
+  }
   $('#edittitle').textContent = name ? `Edit ${name}` : 'New service';
   $('#del').style.display = name ? '' : 'none';
   $('#editerr').textContent = '';
@@ -383,6 +399,13 @@ $('#editform').addEventListener('submit', async (ev) => {
       groups: f.groups.value.trim() || undefined,
       env: textToKv(f.env.value), properties: textToKv(f.properties.value),
     };
+    for (const k of ['ready', 'stopped']) {
+      const t = f[k + 'Type'].value, v = f[k + 'Val'].value.trim();
+      if (!t) continue;
+      if (!v) throw new Error(`${k} check: enter a value`);
+      body[k] = { [t]: t === 'tcp' ? parseInt(v, 10) : v };
+      if (f[k + 'Timeout'].value) body[k].timeout = parseInt(f[k + 'Timeout'].value, 10);
+    }
     await api('PUT', `/api/services/${name}`, body);
     $('#edit').close();
     const s = state.services.find(x => x.name === name);
