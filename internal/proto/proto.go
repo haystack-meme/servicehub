@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const Version = "1.2.0"
+const Version = "1.3.0"
 
 // NameRE limits service names; the unit is <agent prefix><name>.service.
 var NameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
