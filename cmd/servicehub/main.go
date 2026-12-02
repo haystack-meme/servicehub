@@ -49,12 +49,15 @@ type Service struct {
 	Groups      string            `json:"groups,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Properties  map[string]string `json:"properties,omitempty"`
-	Ready       *proto.Check      `json:"ready,omitempty"`   // fully started when this passes
-	Stopped     *proto.Check      `json:"stopped,omitempty"` // fully stopped when this passes
+	Ready       *CheckDef         `json:"ready,omitempty"`   // fully started when this passes
+	Stopped     *CheckDef         `json:"stopped,omitempty"` // fully stopped when this passes
+	Slot        int               `json:"slot,omitempty"`    // port slot on its node: {{port}} / {{publicPort}}
+	Vars        map[string]string `json:"vars,omitempty"`    // extra template variables
+	Autostart   bool              `json:"autostart,omitempty"` // start it whenever its node has booted
 	GPUs        []string          `json:"gpus,omitempty"`    // GPUs of its node it uses; services sharing one never run together
 }
 
-func checkSecs(c *proto.Check, def int) int {
+func checkSecs(c *CheckDef, def int) int {
 	if c == nil {
 		return 0
 	}
@@ -77,6 +80,9 @@ type Defaults struct {
 // Settings are hub-wide options, editable in the UI.
 type Settings struct {
 	UnitPrefix string `json:"unitPrefix,omitempty"` // services run as <prefix><name>.service; default svchub-
+	Slots      *Slots `json:"slots,omitempty"`      // port slots per node (default 20: 9001-9020 -> 127.0.0.1:19001-19020)
+	// AutostartGPU allows "start at boot" for services that use a GPU (off by default).
+	AutostartGPU bool `json:"autostartGPU,omitempty"`
 }
 
 func (s Settings) Prefix() string {
@@ -91,6 +97,7 @@ type Config struct {
 	Defaults Defaults           `json:"defaults"`
 	Nodes    map[string]Node    `json:"nodes"`
 	Services map[string]Service `json:"services"`
+	Links    map[string]Link    `json:"links,omitempty"` // other web interfaces shown on the home page
 }
 
 type Hub struct {
@@ -115,6 +122,7 @@ func main() {
 	useTLS := flag.Bool("tls", false, "serve HTTPS (self-signed certificate unless --tls-cert/--tls-key)")
 	tlsCert := flag.String("tls-cert", "", "certificate file (PEM, with chain) for --tls")
 	tlsKey := flag.String("tls-key", "", "private key file (PEM) for --tls")
+	trustProxy := flag.Bool("trust-proxy", false, "behind a reverse proxy on this host: take the client address and scheme from X-Forwarded-For/-Proto of local connections")
 	version := flag.Bool("version", false, "print version")
 	flag.Parse()
 
@@ -138,7 +146,7 @@ func main() {
 		if *authPath == "" {
 			*authPath = filepath.Join(filepath.Dir(*cfgPath), "auth.json")
 		}
-		runHub(*listen, *port, *keyPath, *cfgPath, *authPath, tlsOpts{*useTLS || *tlsCert != "", *tlsCert, *tlsKey})
+		runHub(*listen, *port, *keyPath, *cfgPath, *authPath, tlsOpts{*useTLS || *tlsCert != "", *tlsCert, *tlsKey}, *trustProxy)
 	default:
 		fmt.Fprintln(os.Stderr, "usage: servicehub --keygen | --pubkey | --serve [--port N] [--listen ADDR]  [--key FILE] [--config FILE]")
 		flag.PrintDefaults()
@@ -151,7 +159,7 @@ type tlsOpts struct {
 	cert, key string
 }
 
-func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts) {
+func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts, trustProxy bool) {
 	priv, err := keys.Load(keyPath)
 	if err != nil {
 		log.Fatalf("load key: %v (run --keygen first)", err)
@@ -164,6 +172,7 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	if _, err := h.load(); err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	go newAutostarter(h).run()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", h.apiState)
@@ -177,6 +186,8 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	mux.HandleFunc("PUT /api/settings", h.apiPutSettings)
 	mux.HandleFunc("PUT /api/services/{name}", h.apiPut)
 	mux.HandleFunc("PUT /api/nodes/{name}/gpus", h.apiNodeGPUs)
+	mux.HandleFunc("PUT /api/links/{name}", h.apiPutLink)
+	mux.HandleFunc("DELETE /api/links/{name}", h.apiDeleteLink)
 	mux.HandleFunc("DELETE /api/services/{name}", h.apiDelete)
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(sub))
@@ -189,7 +200,11 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	if !auth.isSet() {
 		log.Printf("no password set yet: the web UI is open until one is set there")
 	}
-	srv := &http.Server{Addr: net.JoinHostPort(addr, strconv.Itoa(port)), Handler: logReq(auth.middleware(mux)), ReadHeaderTimeout: 10 * time.Second}
+	var handler http.Handler = logReq(auth.middleware(mux))
+	if trustProxy {
+		handler = fromProxy(handler)
+	}
+	srv := &http.Server{Addr: net.JoinHostPort(addr, strconv.Itoa(port)), Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	if !to.on {
 		log.Printf("servicehub %s: http://%s  (config %s, hub key %s)", proto.Version, srv.Addr, cfgPath, keys.FormatPub(h.pub))
 		log.Fatal(srv.ListenAndServe())
@@ -223,7 +238,7 @@ func (h *Hub) load() (*Config, error) {
 	b, err := os.ReadFile(h.path)
 	if errors.Is(err, os.ErrNotExist) {
 		h.prefix.Store(proto.DefaultPrefix)
-		return &Config{Nodes: map[string]Node{}, Services: map[string]Service{}}, nil
+		return &Config{Nodes: map[string]Node{}, Services: map[string]Service{}, Links: map[string]Link{}}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -237,6 +252,9 @@ func (h *Hub) load() (*Config, error) {
 	}
 	if c.Services == nil {
 		c.Services = map[string]Service{}
+	}
+	if c.Links == nil {
+		c.Links = map[string]Link{}
 	}
 	h.prefix.Store(c.Settings.Prefix())
 	return &c, nil
@@ -252,32 +270,26 @@ func (h *Hub) save(c *Config) error {
 }
 
 func (h *Hub) validate(c *Config, name string, s Service) error {
-	if s.URL != "" {
-		if _, err := serviceLink(s.URL, "x"); err != nil {
-			return err
-		}
-	}
-	if s.Ready != nil {
-		if err := s.Ready.Validate(); err != nil {
-			return fmt.Errorf("ready %v", err)
-		}
-	}
-	if s.Stopped != nil {
-		if err := s.Stopped.Validate(); err != nil {
-			return fmt.Errorf("stopped %v", err)
-		}
-	}
 	if !proto.NameRE.MatchString(name) {
 		return errors.New("name must be lowercase letters, digits and dashes")
 	}
 	if _, ok := c.Nodes[s.Node]; !ok {
 		return fmt.Errorf("unknown node %q", s.Node)
 	}
-	if _, err := splitArgs(s.Cmd); err != nil {
-		return err
-	}
 	if strings.TrimSpace(s.Cmd) == "" {
 		return errors.New("command is empty")
+	}
+	if err := validateVars(s.Vars); err != nil {
+		return err
+	}
+	if err := c.checkSlot(s.Node, s.Slot, name); err != nil {
+		return err
+	}
+	if _, err := c.resolve(name, s); err != nil { // every template must expand
+		return err
+	}
+	if err := c.autostartAllowed(s); err != nil {
+		return err
 	}
 	have := map[string]bool{}
 	for _, g := range c.Nodes[s.Node].GPUs {
@@ -431,7 +443,8 @@ func serviceLink(u, nodeAddr string) (string, error) {
 type serviceView struct {
 	Name string `json:"name"`
 	Service
-	Link   string        `json:"link,omitempty"` // resolved URL
+	PublicPort int           `json:"publicPort,omitempty"`
+	Link       string        `json:"link,omitempty"` // resolved URL
 	Status *proto.Status `json:"status,omitempty"`
 	Error  string        `json:"error,omitempty"`
 }
@@ -472,8 +485,11 @@ func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
 	svcs := make([]serviceView, 0, len(c.Services))
 	for name, s := range c.Services {
 		v := serviceView{Name: name, Service: s}
-		if s.URL != "" {
-			v.Link, _ = serviceLink(s.URL, c.Nodes[s.Node].Addr)
+		if s.Slot > 0 {
+			v.PublicPort = c.Settings.Slots.withDefaults().PublicBase + s.Slot
+		}
+		if r, err := c.resolve(name, s); err == nil {
+			v.Link = r.Link
 		}
 		svcs = append(svcs, v)
 	}
@@ -496,7 +512,12 @@ func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
-	writeJSON(w, 200, map[string]any{"nodes": nodes, "services": svcs, "defaults": c.Defaults, "unitPrefix": c.Settings.Prefix()})
+	if isPublic(r) {
+		writeJSON(w, 200, map[string]any{"public": true, "nodes": nodes, "services": publicView(svcs), "links": c.linkViews()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"nodes": nodes, "services": svcs, "links": c.linkViews(), "defaults": c.Defaults,
+		"unitPrefix": c.Settings.Prefix(), "slots": c.Settings.Slots.withDefaults()})
 }
 
 func (h *Hub) lookup(w http.ResponseWriter, name string) (*Config, Service, Node, bool) {
@@ -583,21 +604,24 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	rs, err := c.resolve(name, s)
+	if err != nil {
+		writeJSON(w, 400, errBody(err))
+		return
+	}
 	var res proto.Result
 	do := func(act string) (int, error) {
 		var body any
 		if act == "start" {
-			argv, _ := splitArgs(s.Cmd)
-			body = proto.Spec{Cmd: argv, Workdir: def(s.Workdir, c.Defaults.Workdir), User: def(s.User, c.Defaults.User),
-				Groups: def(s.Groups, c.Defaults.Groups), Env: merge(c.Defaults.Env, s.Env), Properties: merge(c.Defaults.Properties, s.Properties),
-				Ready: s.Ready, Stopped: s.Stopped}
+			body = proto.Spec{Cmd: rs.Argv, Workdir: rs.Workdir, User: def(s.User, c.Defaults.User),
+				Groups: def(s.Groups, c.Defaults.Groups), Env: rs.Env, Properties: rs.Properties,
+				Ready: rs.Ready, Stopped: rs.Stopped}
 		}
 		res = proto.Result{}
 		_, code, err := h.call(ctx, n, "POST", "/v1/units/"+name+"/"+act, body, &res)
 		return code, err
 	}
 	var code int
-	var err error
 	if action == "restart" {
 		if code, err = do("stop"); err == nil && res.OK {
 			code, err = do("start")
@@ -642,6 +666,29 @@ func (h *Hub) stopConflict(ctx context.Context, n Node, other string) (bool, err
 		return false, errors.New(res.Error)
 	}
 	return true, nil
+}
+
+// startService starts a service on its node without waiting for it to be
+// ready (used by autostart; the API's start does more: GPU conflicts, wait).
+func (h *Hub) startService(ctx context.Context, c *Config, name string, s Service) (proto.Result, error) {
+	var res proto.Result
+	n, ok := c.Nodes[s.Node]
+	if !ok {
+		return res, fmt.Errorf("unknown node %q", s.Node)
+	}
+	rs, err := c.resolve(name, s)
+	if err != nil {
+		return res, err
+	}
+	m, _ := h.opLocks.LoadOrStore(name, &sync.Mutex{})
+	m.(*sync.Mutex).Lock()
+	defer m.(*sync.Mutex).Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	spec := proto.Spec{Cmd: rs.Argv, Workdir: rs.Workdir, User: def(s.User, c.Defaults.User), Groups: def(s.Groups, c.Defaults.Groups),
+		Env: rs.Env, Properties: rs.Properties, Ready: rs.Ready, Stopped: rs.Stopped}
+	_, _, err = h.call(ctx, n, "POST", "/v1/units/"+name+"/start", spec, &res)
+	return res, err
 }
 
 // apiNodeGPUs: PUT /api/nodes/{name}/gpus {"gpus":["RTX 4090",…]} names a node's GPUs.
@@ -716,7 +763,7 @@ func (h *Hub) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, errBody(err))
 		return
 	}
-	writeJSON(w, 200, map[string]any{"unitPrefix": c.Settings.Prefix(), "defaultUnitPrefix": proto.DefaultPrefix})
+	writeJSON(w, 200, map[string]any{"unitPrefix": c.Settings.Prefix(), "defaultUnitPrefix": proto.DefaultPrefix, "slots": c.Settings.Slots.withDefaults(), "autostartGPU": c.Settings.AutostartGPU})
 }
 
 // apiPutSettings changes hub settings. The unit prefix can only change while
@@ -724,11 +771,19 @@ func (h *Hub) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 // under the old prefix would be orphaned (still running, invisible to the hub).
 func (h *Hub) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		UnitPrefix string `json:"unitPrefix"`
+		UnitPrefix   string `json:"unitPrefix"`
+		Slots        *Slots `json:"slots"`
+		AutostartGPU *bool  `json:"autostartGPU"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 		writeJSON(w, 400, errBody(err))
 		return
+	}
+	if body.Slots != nil {
+		if err := body.Slots.withDefaults().validate(); err != nil {
+			writeJSON(w, 400, errBody(err))
+			return
+		}
 	}
 	if !proto.PrefixRE.MatchString(body.UnitPrefix) {
 		writeJSON(w, 400, errBody(errors.New("prefix: lowercase letters, digits and dashes, ending in \"-\" (e.g. svchub-), max 32 characters")))
@@ -765,6 +820,25 @@ func (h *Hub) apiPutSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	c.Settings.UnitPrefix = body.UnitPrefix
+	if body.AutostartGPU != nil {
+		c.Settings.AutostartGPU = *body.AutostartGPU
+	}
+	if body.Slots != nil {
+		sl := body.Slots.withDefaults()
+		for n, s := range c.Services {
+			if s.Slot > sl.Count {
+				writeJSON(w, 409, errBody(fmt.Errorf("%s uses slot %d; with %d slots, move it first", n, s.Slot, sl.Count)))
+				return
+			}
+		}
+		for n, l := range c.Links {
+			if l.Slot > sl.Count {
+				writeJSON(w, 409, errBody(fmt.Errorf("link %s uses slot %d; with %d slots, move it first", n, l.Slot, sl.Count)))
+				return
+			}
+		}
+		c.Settings.Slots = &sl
+	}
 	if err := h.save(c); err != nil {
 		writeJSON(w, 500, errBody(err))
 		return
@@ -865,6 +939,88 @@ func (h *Hub) apiDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("deleted service %s", name)
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (h *Hub) apiPutLink(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var l Link
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&l); err != nil {
+		writeJSON(w, 400, errBody(err))
+		return
+	}
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	c, err := h.load()
+	if err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	switch {
+	case !proto.NameRE.MatchString(name):
+		err = errors.New("name must be lowercase letters, digits and dashes")
+	case c.Nodes[l.Node].Addr == "" && (l.Slot > 0 || strings.HasPrefix(l.URL, ":")):
+		err = fmt.Errorf("unknown node %q", l.Node)
+	case l.Slot > 0 && l.URL != "":
+		err = errors.New("set a slot or a URL, not both")
+	case l.Slot == 0 && l.URL == "":
+		err = errors.New("set a slot or a URL")
+	case l.Slot > 0:
+		err = c.checkSlot(l.Node, l.Slot, "link "+name)
+	default:
+		_, err = c.linkURL(l.URL, l.Node, 0)
+	}
+	if err != nil {
+		writeJSON(w, 400, errBody(err))
+		return
+	}
+	c.Links[name] = l
+	if err := h.save(c); err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	log.Printf("saved link %s", name)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (h *Hub) apiDeleteLink(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	c, err := h.load()
+	if err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	if _, ok := c.Links[name]; !ok {
+		writeJSON(w, 404, errBody(fmt.Errorf("no link %q", name)))
+		return
+	}
+	delete(c.Links, name)
+	if err := h.save(c); err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	log.Printf("deleted link %s", name)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// fromProxy: for requests a reverse proxy on this host forwards, use the
+// client address and scheme it reports (rate limits, logs, secure cookies).
+func fromProxy(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ip := net.ParseIP(nodeHost(r.RemoteAddr)); ip != nil && ip.IsLoopback() {
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				parts := strings.Split(xff, ",")
+				if c := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); c != nil {
+					r.RemoteAddr = net.JoinHostPort(c.String(), "0")
+				}
+			}
+			if r.Header.Get("X-Forwarded-Proto") == "https" && r.TLS == nil {
+				r.TLS = &tls.ConnectionState{} // marks the request as HTTPS (secure cookies)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ---- helpers ----

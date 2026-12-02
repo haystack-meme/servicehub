@@ -10,6 +10,7 @@ package main
 // survive hub restarts and all sessions end when the password changes.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/rand"
@@ -250,6 +251,11 @@ func (au *Auth) fail(r *http.Request) {
 
 // ---- handlers ----
 
+type publicKey struct{}
+
+// isPublic: the request is served as the read-only public view.
+func isPublic(r *http.Request) bool { v, _ := r.Context().Value(publicKey{}).(bool); return v }
+
 func (au *Auth) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The UI shell and the auth endpoints are always reachable.
@@ -260,6 +266,12 @@ func (au *Auth) middleware(next http.Handler) http.Handler {
 		// API keys work for everything except managing keys.
 		if au.authorized(r) || (!strings.HasPrefix(r.URL.Path, "/api/keys") && au.keyFromRequest(r)) {
 			next.ServeHTTP(w, r)
+			return
+		}
+		// Without a login, the state is readable as the public home page
+		// (machines, services and their links; no commands or settings).
+		if r.Method == "GET" && r.URL.Path == "/api/state" {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), publicKey{}, true)))
 			return
 		}
 		writeJSON(w, 401, map[string]any{"ok": false, "error": "login required", "login": true})

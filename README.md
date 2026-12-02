@@ -80,6 +80,7 @@ Settings for the scripts go in `local.env` (gitignored):
 | `HUB_DIR` | `/opt/servicehub` | hub binary, `hub.key`, `config.json` |
 | `HUB_PORT` / `HUB_LISTEN` | `8700` / `0.0.0.0` | web UI address |
 | `HUB_TLS` | `1` | `1` = HTTPS with a self-signed certificate, `0` = plain HTTP |
+| `HUB_ARGS` | – | extra hub flags, e.g. `--trust-proxy` behind a reverse proxy on the same host |
 | `AGENT_PORT` | `8701` | agent port |
 | `HUB_UNIT` / `AGENT_UNIT` | `servicehub` / `servicehub-agent` | names of the hub's and agents' own units |
 
@@ -133,6 +134,9 @@ UI edits the same file.
   directly, without a shell; use `sh -c '…'` for pipes or redirects.
 - `url` (optional) adds an "Open" link in the UI while the service runs:
   `:8080` or `:8080/path` means that port on the service's node, or give a full `http(s)://` URL.
+  With a `slot` it defaults to the slot's public port (see [Port slots](#port-slots-and-templates)).
+- `slot` and `vars`: see [Port slots and templates](#port-slots-and-templates).
+- `autostart`: see [Start at boot](#start-at-boot).
 - `user` is required, per service or in `defaults`. `workdir` defaults to that
   user's home. `properties` are passed to `systemd-run -p`.
 - `nodes.<name>.gpus` (optional, also in the UI: **GPUs** on a node's card)
@@ -220,6 +224,88 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
            [--tls] [--tls-cert cert.pem --tls-key key.pem]
 ```
 
+## Port slots and templates
+
+Give every machine the same block of ports once, in a reverse proxy, and let
+the hub place services in it. **Slot N** of a node is served to the network
+on `publicBase + N` (default 9001-9020, HTTPS) and forwarded to
+`127.0.0.1:internalBase + N` (default 19001-19020), where the service
+listens with plain HTTP that never leaves the machine. The proxy config never
+changes; moving a service is a dropdown in its edit dialog.
+
+```sh
+# on every node (nginx >= 1.25.1), with that machine's certificate:
+deploy/nginx-slots.sh /etc/ssl/my.crt /etc/ssl/my.key > /etc/nginx/conf.d/servicehub-slots.conf
+nginx -t && systemctl reload nginx
+```
+
+The generated servers allow long requests (1 h), stream without buffering
+(server-sent events, live logs, token streams), pass WebSockets, accept 2 GB
+uploads, and redirect plain `http://` on a slot port to `https://`. A slot
+with nothing running answers 502.
+
+A service with `"slot": N` can use these **template variables** anywhere in
+its command, working directory, environment, properties, checks and link:
+
+| | |
+|---|---|
+| `{{port}}` | internal port, `internalBase + N`: listen on `127.0.0.1:{{port}}` |
+| `{{publicPort}}` | public port, `publicBase + N` |
+| `{{slot}}`, `{{name}}`, `{{node}}`, `{{host}}` | slot number, service name, node name, node address |
+| `{{anything}}` | your own, from the service's `vars` |
+
+```json
+"llm": {
+  "node": "gpu-box", "slot": 3, "vars": { "model": "/models/llm.gguf" },
+  "cmd": "llama-server -m {{model}} --host 127.0.0.1 --port {{port}}",
+  "ready":   { "http": ":{{port}}/health", "timeout": 600 },
+  "stopped": { "tcp": "{{port}}" }
+}
+```
+
+Unknown variables, or `{{port}}` without a slot, are rejected when you save.
+A slot can be held by one service (or link) per node. A slotted service
+links to `https://<node>:<publicPort>/` unless it sets `url` (a `/path` there
+means that path on its public port). Slot count, bases and scheme are under
+**Settings** (`settings.slots`); if you change them, regenerate the proxy
+config.
+
+**Links** are web interfaces that aren't hub services (a permanent app, the
+hub itself): `"links": {"wiki": {"node": "pi", "slot": 2}}` or
+`{"url": "https://…"}`. A link with a slot reserves it. Edit them under
+**Links** in the UI or with `PUT /api/links/{name}`.
+
+## Public home page
+
+Once a password is set, the hub's page is still readable without logging
+in: every machine with its load, memory, GPUs and the links to all the web
+interfaces on it (services with their state, plus links). Commands,
+environments, users, paths and settings are only shown after logging in,
+and every change (start, stop, edit, settings, keys) needs the login. Put
+the hub behind your proxy as well by giving it a slot: run it with
+`--listen 127.0.0.1 --port <internal port> --trust-proxy` (in `local.env`:
+`HUB_PORT`, `HUB_LISTEN=127.0.0.1`, `HUB_TLS=0`, `HUB_ARGS=--trust-proxy`), so
+it takes the client address (login rate limits, logs) and scheme (secure
+cookies) from the proxy's `X-Forwarded-For`/`-Proto` headers, and add a link
+for it.
+
+## Start at boot
+
+Services are transient: they are gone after their node reboots. Tick **Start
+at boot** (`"autostart": true`) and the hub starts the service again whenever
+its node has booted. Agents report a boot id (the kernel's boot id plus the
+start time of PID 1, so restarted containers count too); the hub remembers
+the last boot it handled per node in `state.json` next to the config. So:
+
+- a node that reboots gets its autostart services back within ~15 s of its agent answering;
+- a node that rebooted while the hub was down is caught up when the hub returns;
+- a service you stopped by hand stays stopped when the hub restarts, until the next boot;
+- a failed start is retried up to 5 times per boot; crashes are systemd's job (`Restart=on-failure`).
+
+Services that use a GPU can't start at boot unless **Settings → Allow "start
+at boot" for services that use a GPU** (`settings.autostartGPU`) is on: GPU
+jobs are usually started deliberately, one at a time.
+
 ## GPU sharing
 
 Two services on the same node that use the same GPU can't run together: the
@@ -246,15 +332,16 @@ removed while no service uses it.
 
 | | |
 |---|---|
-| `GET /api/state` | nodes (online, load, memory, uptime) and services with live state |
+| `GET /api/state` | nodes (online, load, memory, uptime), services with live state, links; without a login the public view (`"public": true`, no commands or settings) |
 | `POST /api/services/{name}/start\|stop\|restart[?wait=1]` | `wait=1`: return once ready; start/restart first stop services sharing a GPU (`"stopped": [...]`) |
 | `GET /api/services/{name}/wait?for=ready\|stopped&timeout=300` | block until ready / fully stopped |
 | `GET /api/services/{name}/logs?lines=300` | journal output (text) |
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |
 | `PUT /api/nodes/{name}/gpus` `{"gpus": ["RTX 4090", …]}` | name a node's GPUs (see [GPU sharing](#gpu-sharing)) |
+| `PUT /api/links/{name}` `{"node", "slot"}` or `{"url"}`, `DELETE /api/links/{name}` | links shown on the home page (see [Port slots](#port-slots-and-templates)) |
 | `GET /api/hub` | version and hub public key |
-| `GET /api/settings`, `PUT /api/settings` `{"unitPrefix": "svchub-"}` | hub settings |
+| `GET /api/settings`, `PUT /api/settings` `{"unitPrefix": "svchub-", "slots": {"count": 20, "publicBase": 9000, "internalBase": 19000, "scheme": "https"}}` | hub settings |
 | `GET /api/auth` | `{passwordSet, loggedIn}` |
 | `POST /api/auth/login` / `logout` | `{"password": "…"}` → session cookie |
 | `GET /api/keys`, `POST /api/keys` `{"name"}`, `DELETE /api/keys/{id}` | API keys (session or password only; a new key is returned once) |

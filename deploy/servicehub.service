@@ -8,7 +8,7 @@ Type=simple
 User=@USER@
 Group=@USER@
 WorkingDirectory=@DIR@
-ExecStart=@DIR@/servicehub --serve --port @PORT@ --listen @LISTEN@ @TLS@ --key @DIR@/hub.key --config @DIR@/config.json
+ExecStart=@DIR@/servicehub --serve --port @PORT@ --listen @LISTEN@ @TLS@ --key @DIR@/hub.key --config @DIR@/config.json @ARGS@
 Restart=on-failure
 RestartSec=3
 

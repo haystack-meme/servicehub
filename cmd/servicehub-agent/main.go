@@ -317,7 +317,7 @@ func handleInfo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, proto.Result{Error: "invalid prefix"})
 		return
 	}
-	info := proto.Info{Prefix: prefix, Version: proto.Version, CPUs: runtime.NumCPU(), Running: []string{}}
+	info := proto.Info{Prefix: prefix, Version: proto.Version, CPUs: runtime.NumCPU(), Running: []string{}, BootID: bootID()}
 	info.Hostname, _ = os.Hostname()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		fmt.Sscan(string(b), &info.UptimeSec)
@@ -388,4 +388,17 @@ func def(s, d string) string {
 		return d
 	}
 	return s
+}
+
+// bootID changes on every boot: the kernel's boot id plus the start time of
+// PID 1 (so a restarted container, which shares the host kernel, counts too).
+func bootID() string {
+	id, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	st, _ := os.ReadFile("/proc/1/stat")
+	f := strings.Fields(string(st))
+	start := ""
+	if len(f) > 21 {
+		start = f[21]
+	}
+	return strings.TrimSpace(string(id)) + "/" + start
 }

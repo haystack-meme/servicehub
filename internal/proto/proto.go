@@ -108,6 +108,7 @@ type Info struct {
 	CPUs       int      `json:"cpus"`
 	Running    []string `json:"running"` // active managed units
 	Prefix     string   `json:"prefix"`
+	BootID     string   `json:"bootId,omitempty"` // changes on every boot (agents 1.3+)
 }
 
 type Result struct {

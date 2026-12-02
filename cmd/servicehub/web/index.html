@@ -108,6 +108,17 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .gpuchecks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
 .gpuchecks label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; }
 .gpuchecks input { width: auto; }
+.ifaces { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+.iface { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.iface .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.iface .port { font: 11.5px var(--mono); color: var(--muted); }
+.iface a.go { font-size: 12px; font-weight: 600; color: var(--accent); text-decoration: none; }
+.iface a.go:hover { text-decoration: underline; }
+.iface .off { color: var(--muted); font-size: 12px; }
+.sdot { width: 7px; height: 7px; border-radius: 50%; background: var(--idle); flex: none; }
+.sdot.up { background: var(--ok); } .sdot.wait { background: var(--warn); } .sdot.bad { background: var(--bad); }
+.nodes.big { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.public .admin { display: none !important; }
 @media (max-width: 760px) {
   header, main { padding-left: 16px; padding-right: 16px; }
   .hide-sm { display: none; }
@@ -126,15 +137,21 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
   <button class="btn" id="keysbtn">API keys</button>
   <button class="btn hidden" id="pwbtn">Change password</button>
   <button class="btn hidden" id="logout">Log out</button>
+  <button class="btn primary hidden" id="loginbtn">Log in</button>
 </header>
 <main>
   <div class="banner hidden" id="nopw"><span>No password is set: anyone on your network can control these services.</span><button class="btn sm primary" id="setpw">Set password</button></div>
-  <h2>Nodes</h2>
-  <div class="nodes" id="nodes"></div>
-  <h2>Services <span class="spacer"></span><button class="btn primary sm" id="new">New service</button></h2>
-  <div class="card"><table>
+  <h2>Machines</h2>
+  <div class="nodes big" id="nodes"></div>
+  <h2 class="admin">Services <span class="spacer"></span><button class="btn primary sm" id="new">New service</button></h2>
+  <div class="card admin"><table>
     <thead><tr><th>Service</th><th>Node</th><th>State</th><th class="hide-sm">Command</th><th></th></tr></thead>
     <tbody id="svcs"></tbody>
+  </table></div>
+  <h2 class="admin">Links <small style="text-transform:none;letter-spacing:0;font-weight:400">other web interfaces shown on the machines (not services)</small><span class="spacer"></span><button class="btn sm" id="newlink">Add link</button></h2>
+  <div class="card admin"><table>
+    <thead><tr><th>Name</th><th>Node</th><th>Address</th><th></th></tr></thead>
+    <tbody id="links"></tbody>
   </table></div>
 </main>
 
@@ -148,10 +165,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
       </div>
       <div class="row2">
         <div><label>Description <small>optional</small></label><input name="description" placeholder="what it does"></div>
-        <div><label>Link <small>optional: <code>:8080</code> = port on its node, or a full URL</small></label><input name="url" placeholder=":8080"></div>
+        <div><label>Link <small>optional; with a slot it defaults to its public port. <code>/path</code>, <code>:8080</code> or a URL</small></label><input name="url" placeholder="/"></div>
       </div>
-      <label>Command <small>run directly, not through a shell; quotes work as in sh</small></label>
-      <textarea name="cmd" rows="4" required placeholder="/usr/bin/python3 -m http.server 8000"></textarea>
+      <label>Command <small>run directly, not through a shell; quotes work as in sh; <code>{{port}}</code>, <code>{{publicPort}}</code>, <code>{{host}}</code>, <code>{{name}}</code>, <code>{{node}}</code> and your variables are filled in</small></label>
+      <textarea name="cmd" rows="4" required placeholder="/usr/bin/python3 -m http.server {{port}} --bind 127.0.0.1"></textarea>
       <div class="row2">
         <div><label>Working directory <small>empty: hub default, else user's home</small></label><input name="workdir"></div>
         <div><label>Run as user <small>empty: hub default</small></label><input name="user"></div>
@@ -160,8 +177,14 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
         <div><label>Extra groups <small>space separated; empty: hub default</small></label><input name="groups"></div>
         <div></div>
       </div>
+      <div class="row2">
+        <div><label>Port slot <small>gives <code>{{port}}</code> (listen on 127.0.0.1) and <code>{{publicPort}}</code></small></label><select name="slot"></select></div>
+        <div><label>Variables <small>KEY=value per line, used as <code>{{KEY}}</code></small></label><textarea name="vars" rows="1"></textarea></div>
+      </div>
+      <p class="meta" id="slothint" style="margin:6px 0 0"></p>
       <label>GPUs <small>the ones it uses; starting it stops the other services that use any of them</small></label>
       <div class="gpuchecks" id="gpuchecks"></div>
+      <label class="live" style="margin-top:12px;font-weight:600;color:var(--text)"><input type="checkbox" name="autostart"> Start at boot <small style="font-weight:400;color:var(--muted)">the hub starts it whenever its machine has booted (not for GPU services unless allowed in Settings)</small></label>
       <label>Ready check <small>when is it fully started? runs on the node; e.g. http <code>:8080/health</code>, tcp <code>8080</code>, or a script (exit 0 = ready)</small></label>
       <div class="chk"><select name="readyType"><option value="">none</option><option value="http">HTTP 2xx/3xx</option><option value="tcp">TCP port open</option><option value="cmd">script</option></select>
         <input name="readyVal" placeholder=":8080/health"><input name="readyTimeout" type="number" min="1" placeholder="120 s" title="timeout in seconds"></div>
@@ -190,10 +213,11 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 
 <div id="login"><form class="card" id="loginform">
   <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="5" fill="#3b82f6"/><circle cx="5" cy="8" r="3" fill="#10b981"/><circle cx="27" cy="8" r="3" fill="#10b981"/><circle cx="16" cy="28" r="3" fill="#10b981"/><path d="M7 9l6 5M25 9l-6 5M16 21v4" stroke="#94a3b8" stroke-width="2"/></svg>
-  <h1>Service Hub</h1><p>Enter the password to continue.</p>
+  <h1>Service Hub</h1><p>Log in to start, stop or change services.</p>
   <input type="password" name="password" autocomplete="current-password" placeholder="Password" required autofocus>
   <div class="formerr" id="loginerr"></div>
   <button class="btn primary" type="submit">Log in</button>
+  <button class="btn" type="button" onclick="document.getElementById('login').classList.remove('show')">Back</button>
 </form></div>
 
 <dialog id="pw">
@@ -226,6 +250,29 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
   </div>
 </dialog>
 
+<dialog id="linkdlg">
+  <form id="linkform">
+    <div class="hd"><h3 id="linktitle">Link</h3></div>
+    <div class="bd">
+      <div class="row2">
+        <div><label>Name</label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
+        <div><label>Node</label><select name="node"></select></div>
+      </div>
+      <label>Description <small>optional</small></label><input name="description">
+      <div class="row2">
+        <div><label>Port slot <small>if the proxy forwards it</small></label><select name="slot"></select></div>
+        <div><label>or URL <small><code>:8080</code> on the node, or a full URL</small></label><input name="url"></div>
+      </div>
+      <div class="formerr" id="linkerr"></div>
+    </div>
+    <div class="ft">
+      <button type="button" class="btn danger" id="linkdel" style="margin-right:auto">Delete</button>
+      <button type="button" class="btn" onclick="this.closest('dialog').close()">Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="nodegpus">
   <form id="gpuform">
     <div class="hd"><h3 id="gputitle">GPUs</h3></div>
@@ -250,6 +297,15 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
       <input name="unitPrefix" required pattern="[a-z0-9][a-z0-9\-]{0,30}-" maxlength="32" autocomplete="off">
       <p class="meta" id="prefixpreview" style="margin:8px 0 0"></p>
       <p class="meta" style="margin:8px 0 0">Every service runs on its node as <b>&lt;prefix&gt;&lt;name&gt;.service</b>, so you can tell Service Hub's services apart from everything else (<code>systemctl list-units '<span id="prefixglob"></span>*'</code>). The prefix can only be changed while no service is running.</p>
+      <label style="margin-top:16px">Port slots <small>slot N = public port <b>public base + N</b>, forwarded to <b>127.0.0.1:(internal base + N)</b> by your reverse proxy</small></label>
+      <div class="row2" style="grid-template-columns:1fr 1fr 1fr 1fr">
+        <div><small>slots</small><input name="slotCount" type="number" min="1" max="200"></div>
+        <div><small>public base</small><input name="publicBase" type="number" min="1" max="65000"></div>
+        <div><small>internal base</small><input name="internalBase" type="number" min="1" max="65000"></div>
+        <div><small>scheme</small><select name="scheme"><option>https</option><option>http</option></select></div>
+      </div>
+      <p class="meta" id="slotpreview" style="margin:8px 0 0"></p>
+      <label class="live" style="margin-top:16px;font-weight:600;color:var(--text)"><input type="checkbox" name="autostartGPU"> Allow "start at boot" for services that use a GPU</label>
       <div class="formerr" id="seterr"></div>
     </div>
     <div class="ft">
@@ -308,10 +364,41 @@ function renderNodes() {
           <span>uptime</span><span>${fmtDur(i.uptimeSec)}</span>
           <span>agent</span><span>v${esc(i.version)}</span>
         </div>` : `<div class="err">${esc(n.error || 'offline')}</div>`}
-      <div class="gpurow"><div class="gpus">${(n.gpus || []).map(g => `<span class="gpu">${esc(g)}</span>`).join('') || '<span style="color:var(--muted)">no GPUs listed</span>'}</div>
-        <button class="btn sm" data-gpus="${esc(n.name)}">GPUs</button></div>
+      <div class="gpurow ${(n.gpus || []).length ? '' : 'admin'}"><div class="gpus">${(n.gpus || []).map(g => `<span class="gpu">${esc(g)}</span>`).join('') || '<span style="color:var(--muted)">no GPUs listed</span>'}</div>
+        <button class="btn sm admin" data-gpus="${esc(n.name)}">GPUs</button></div>
+      ${ifaces(n)}
     </div>`;
   }).join('');
+}
+
+// web interfaces on a node: services with a link, plus static links
+function ifaces(n) {
+  const rows = [];
+  for (const s of state.services.filter(s => s.node === n.name && s.link)) {
+    const st = s.status || {};
+    const up = st.state === 'active' && (!st.health || st.health === 'ready');
+    const wait = ['activating', 'deactivating'].includes(st.state) || st.health === 'starting';
+    const bad = st.state === 'failed' || ['unhealthy', 'timeout'].includes(st.health);
+    rows.push(`<div class="iface"><span class="sdot ${up ? 'up' : wait ? 'wait' : bad ? 'bad' : ''}" title="${esc(st.health || st.state || 'unknown')}"></span>
+      <span class="nm" title="${esc(s.description || '')}">${esc(s.name)}</span>${s.publicPort ? `<span class="port">:${s.publicPort}</span>` : ''}
+      ${up || wait ? `<a class="go" href="${esc(s.link)}" target="_blank" rel="noopener">Open ↗</a>` : `<span class="off">stopped</span>`}</div>`);
+  }
+  for (const l of (state.links || []).filter(l => l.node === n.name && l.href)) {
+    rows.push(`<div class="iface"><span class="sdot up" style="background:var(--accent)" title="permanent"></span>
+      <span class="nm" title="${esc(l.description || '')}">${esc(l.name)}</span>${l.publicPort ? `<span class="port">:${l.publicPort}</span>` : ''}
+      <a class="go" href="${esc(l.href)}" target="_blank" rel="noopener">Open ↗</a></div>`);
+  }
+  return rows.length ? `<div class="ifaces">${rows.join('')}</div>` : '';
+}
+
+function renderLinks() {
+  const el = $('#links');
+  const ls = state.links || [];
+  el.innerHTML = ls.length ? ls.map(l => `<tr><td><div class="svc-name">${esc(l.name)}</div>${l.description ? `<div class="svc-desc">${esc(l.description)}</div>` : ''}</td>
+    <td><span class="pill">${esc(l.node || '–')}</span></td>
+    <td>${l.href ? `<a class="open" style="margin:0" href="${esc(l.href)}" target="_blank" rel="noopener">${esc(l.href)}</a>` : ''}${l.slot ? ` <span class="pill">slot ${l.slot}</span>` : ''}</td>
+    <td><div class="actions"><button class="btn sm" data-link="${esc(l.name)}">Edit</button></div></td></tr>`).join('')
+    : `<tr><td colspan="4" class="empty">No links. Add the web interfaces that aren't services (e.g. this hub, permanent apps).</td></tr>`;
 }
 
 function renderServices() {
@@ -337,7 +424,7 @@ function renderServices() {
     const reachable = !!st && !b;
     return `<tr>
       <td><div class="svc-name">${esc(s.name)}${s.link && running ? ` <a class="open" href="${esc(s.link)}" target="_blank" rel="noopener" title="${esc(s.link)}">Open ↗</a>` : ''}</div>${s.description ? `<div class="svc-desc">${esc(s.description)}</div>` : ''}</td>
-      <td><span class="pill">${esc(s.node)}</span>${(s.gpus || []).length ? `<div class="gpus">${s.gpus.map(g => `<span class="gpu">${esc(g)}</span>`).join('')}</div>` : ''}</td>
+      <td><span class="pill">${esc(s.node)}</span>${s.slot ? ` <span class="pill" title="slot ${s.slot}: public :${s.publicPort}">:${s.publicPort}</span>` : ''}${s.autostart ? ` <span class="pill" title="starts at boot">boot</span>` : ''}${(s.gpus || []).length ? `<div class="gpus">${s.gpus.map(g => `<span class="gpu">${esc(g)}</span>`).join('')}</div>` : ''}</td>
       <td><span class="badge ${cls}">${badge}</span>${meta ? `<div class="meta">${meta}</div>` : ''}</td>
       <td class="hide-sm"><div class="cmd" title="${esc(s.cmd)}">${esc(s.cmd)}</div></td>
       <td><div class="actions">
@@ -357,10 +444,13 @@ async function refresh() {
   loading = true;
   try {
     state = await api('GET', '/api/state');
+    document.body.classList.toggle('public', !!state.public);
+    $('#loginbtn').classList.toggle('hidden', !state.public);
     const on = state.nodes.filter(n => n.online).length;
     const run = state.services.filter(s => s.status?.state === 'active').length;
-    $('#sub').textContent = `${on}/${state.nodes.length} nodes online · ${run}/${state.services.length} services running`;
-    renderNodes(); renderServices();
+    $('#sub').textContent = `${on}/${state.nodes.length} machines online · ${run}/${state.services.length} services running`;
+    renderNodes();
+    if (!state.public) { renderServices(); renderLinks(); }
   } catch (e) { $('#sub').textContent = 'hub unreachable: ' + e.message; }
   finally { loading = false; }
 }
@@ -423,6 +513,17 @@ function textToKv(t) {
   }
   return Object.keys(o).length ? o : undefined;
 }
+// slot options for a node; slots held by others are disabled
+function slotOptions(node, cur, self) {
+  const sl = state.slots || { count: 20, publicBase: 9000, internalBase: 19000 };
+  const owner = {};
+  for (const s of state.services) if (s.slot && s.node === node && s.name !== self) owner[s.slot] = s.name;
+  for (const l of state.links || []) if (l.slot && l.node === node && 'link ' + l.name !== self) owner[l.slot] = 'link ' + l.name;
+  let h = `<option value="0">none</option>`;
+  for (let i = 1; i <= sl.count; i++) h += `<option value="${i}" ${i === cur ? 'selected' : ''} ${owner[i] ? 'disabled' : ''}>${i}: :${sl.publicBase + i} → 127.0.0.1:${sl.internalBase + i}${owner[i] ? ` (${esc(owner[i])})` : ''}</option>`;
+  return h;
+}
+
 function openEdit(name) {
   const f = $('#editform');
   const s = state.services.find(x => x.name === name) || {};
@@ -443,7 +544,15 @@ function openEdit(name) {
       : `<span class="meta" style="margin:0">No GPUs listed for this node (use the GPUs button on its card).</span>`;
   };
   gpuBoxes(s.gpus || []);
-  f.node.onchange = () => gpuBoxes([]);
+  const slotHint = () => {
+    const sl = state.slots || {}, n = +f.slot.value;
+    $('#slothint').innerHTML = n ? `<code>{{port}}</code> = ${sl.internalBase + n} (listen on 127.0.0.1) · <code>{{publicPort}}</code> = ${sl.publicBase + n} (what the network sees)` : 'No slot: <code>{{port}}</code> and <code>{{publicPort}}</code> are not available.';
+  };
+  f.slot.innerHTML = slotOptions(f.node.value, s.slot || 0, name); slotHint();
+  f.slot.onchange = slotHint;
+  f.node.onchange = () => { gpuBoxes([]); f.slot.innerHTML = slotOptions(f.node.value, 0, name); slotHint(); };
+  f.vars.value = kvToText(s.vars);
+  f.autostart.checked = !!s.autostart;
   for (const k of ['ready', 'stopped']) {
     const c = s[k] || {};
     const t = c.http ? 'http' : c.tcp ? 'tcp' : c.cmd ? 'cmd' : '';
@@ -471,11 +580,14 @@ $('#editform').addEventListener('submit', async (ev) => {
     };
     const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map(x => x.value);
     if (gpus.length) body.gpus = gpus;
+    if (+f.slot.value) body.slot = +f.slot.value;
+    if (f.autostart.checked) body.autostart = true;
+    body.vars = textToKv(f.vars.value);
     for (const k of ['ready', 'stopped']) {
       const t = f[k + 'Type'].value, v = f[k + 'Val'].value.trim();
       if (!t) continue;
       if (!v) throw new Error(`${k} check: enter a value`);
-      body[k] = { [t]: t === 'tcp' ? parseInt(v, 10) : v };
+      body[k] = { [t]: t === 'tcp' && /^\d+$/.test(v) ? parseInt(v, 10) : v };
       if (f[k + 'Timeout'].value) body[k].timeout = parseInt(f[k + 'Timeout'].value, 10);
     }
     await api('PUT', `/api/services/${name}`, body);
@@ -500,7 +612,7 @@ async function loadAuth() {
   $('#logout').classList.toggle('hidden', !auth.passwordSet || !auth.loggedIn);
   $('#keysbtn').classList.toggle('hidden', !auth.loggedIn);
   $('#setbtn').classList.toggle('hidden', !auth.loggedIn);
-  if (auth.passwordSet && !auth.loggedIn) showLogin();
+  if (auth.loggedIn && $('#login').classList.contains('show')) $('#login').classList.remove('show');
 }
 function showLogin() {
   if ($('#login').classList.contains('show')) return;
@@ -571,6 +683,39 @@ $('#keylist').addEventListener('click', async (ev) => {
 });
 $('#keys').addEventListener('close', () => { $('#newkeyval').value = ''; });
 
+// ---- links ----
+let editingLink = null;
+function openLink(name) {
+  const f = $('#linkform');
+  const l = (state.links || []).find(x => x.name === name) || {};
+  editingLink = name || null;
+  f.node.innerHTML = state.nodes.map(n => `<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
+  f.name.value = name || ''; f.name.disabled = !!name;
+  f.node.value = l.node || state.nodes[0]?.name || '';
+  f.description.value = l.description || ''; f.url.value = l.url || '';
+  f.slot.innerHTML = slotOptions(f.node.value, l.slot || 0, name ? 'link ' + name : null);
+  f.node.onchange = () => { f.slot.innerHTML = slotOptions(f.node.value, 0, name ? 'link ' + name : null); };
+  $('#linktitle').textContent = name ? `Edit link ${name}` : 'Add link';
+  $('#linkdel').style.display = name ? '' : 'none';
+  $('#linkerr').textContent = '';
+  $('#linkdlg').showModal();
+}
+$('#newlink').onclick = () => openLink(null);
+$('#links').addEventListener('click', (ev) => { const b = ev.target.closest('button[data-link]'); if (b) openLink(b.dataset.link); });
+$('#linkform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target, name = f.name.value.trim();
+  try {
+    await api('PUT', `/api/links/${name}`, { node: f.node.value, slot: +f.slot.value || undefined, url: f.url.value.trim() || undefined, description: f.description.value.trim() || undefined });
+    $('#linkdlg').close(); toast(`Link ${name} saved`); refresh();
+  } catch (e) { $('#linkerr').textContent = e.message; }
+});
+$('#linkdel').onclick = async () => {
+  if (!editingLink || !confirm(`Delete link "${editingLink}"?`)) return;
+  try { await api('DELETE', `/api/links/${editingLink}`); $('#linkdlg').close(); toast(`Link ${editingLink} deleted`); refresh(); }
+  catch (e) { $('#linkerr').textContent = e.message; }
+};
+
 // ---- node GPUs ----
 let gpuNode = null;
 $('#nodes').addEventListener('click', (ev) => {
@@ -602,24 +747,36 @@ $('#setbtn').onclick = async () => {
   $('#seterr').textContent = '';
   try {
     const st = await api('GET', '/api/settings');
-    $('#setform').unitPrefix.value = st.unitPrefix;
-    $('#setform').unitPrefix.placeholder = st.defaultUnitPrefix;
-    previewPrefix();
+    const f = $('#setform');
+    f.unitPrefix.value = st.unitPrefix;
+    f.unitPrefix.placeholder = st.defaultUnitPrefix;
+    f.autostartGPU.checked = !!st.autostartGPU; f.slotCount.value = st.slots.count; f.publicBase.value = st.slots.publicBase; f.internalBase.value = st.slots.internalBase; f.scheme.value = st.slots.scheme;
+    previewPrefix(); previewSlots();
     $('#settings').showModal();
   } catch (e) { toast(e.message, true); }
 };
 $('#setform').unitPrefix.addEventListener('input', previewPrefix);
+function previewSlots() {
+  const f = $('#setform'), n = +f.slotCount.value, p = +f.publicBase.value, i = +f.internalBase.value;
+  $('#slotpreview').innerHTML = n ? `slot 1 = <span class="pill">:${p + 1} → 127.0.0.1:${i + 1}</span> … slot ${n} = <span class="pill">:${p + n} → 127.0.0.1:${i + n}</span>. Changing these moves every slotted service; update your proxy config to match (deploy/nginx-slots.sh).` : '';
+}
+['slotCount', 'publicBase', 'internalBase'].forEach(k => $('#setform')[k].addEventListener('input', previewSlots));
 $('#setform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   try {
-    const r = await api('PUT', '/api/settings', { unitPrefix: ev.target.unitPrefix.value.trim() });
+    const f = ev.target;
+    const r = await api('PUT', '/api/settings', { unitPrefix: f.unitPrefix.value.trim(),
+      slots: { count: +f.slotCount.value, publicBase: +f.publicBase.value, internalBase: +f.internalBase.value, scheme: f.scheme.value },
+      autostartGPU: f.autostartGPU.checked });
     $('#settings').close(); toast(`Unit prefix is now ${r.unitPrefix}`); refresh();
   } catch (e) { $('#seterr').textContent = e.message; }
 });
 
 $('#setpw').onclick = openPw;
+$('#loginbtn').onclick = showLogin;
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && $('#login').classList.contains('show')) $('#login').classList.remove('show'); });
 $('#pwbtn').onclick = openPw;
-$('#logout').onclick = async () => { await api('POST', '/api/auth/logout'); await loadAuth(); };
+$('#logout').onclick = async () => { await api('POST', '/api/auth/logout'); await loadAuth(); refresh(); };
 
 // ---- wiring ----
 $('#svcs').addEventListener('click', (ev) => {
@@ -638,7 +795,7 @@ $('#svcs').addEventListener('click', (ev) => {
 $('#new').onclick = () => openEdit(null);
 $('#refresh').onclick = refresh;
 loadAuth().then(refresh, refresh);
-setInterval(() => { if (!document.hidden && !$('#edit').open && !$('#nodegpus').open && !$('#login').classList.contains('show')) refresh(); }, 4000);
+setInterval(() => { if (!document.hidden && !$('#edit').open && !$('#nodegpus').open && !$('#linkdlg').open && !$('#login').classList.contains('show')) refresh(); }, 4000);
 </script>
 </body>
 </html>

@@ -59,7 +59,9 @@ echo "== nodes and auth"
 check "all 3 nodes online" test "$(api $H/api/state | jq_ "sum(n['online'] for n in d['nodes'])")" = 3
 check "open while no password" test "$(code $H/api/state)" = 200
 api -c jar -X POST $H/api/auth/password -d '{"new":"test-password"}' >/dev/null
-check "locked after password set" test "$(code $H/api/state)" = 401
+check "after password set: state is the public view" test "$(curl -sk $H/api/state | jq_ "d.get('public')")" = True
+check "...and changes need a login" test "$(code -X PUT $H/api/services/x -d '{}')" = 401
+check "...settings too" test "$(code $H/api/settings)" = 401
 check "basic auth works" test "$(code -u x:test-password $H/api/state)" = 200
 KEY=$(curl -sk -b jar -H 'content-type: application/json' -X POST $H/api/keys -d '{"name":"test"}' | jq_ "d['key']")
 AUTH=(-H "Authorization: Bearer $KEY")
@@ -235,6 +237,55 @@ r=$(act gab restart)
 check "restart stops the sharing services too" test "$(echo "$r" | jq_ "d['stopped']") $(state gab state)" = "['ga', 'gb'] active"
 for s_ in ga gb gab gnone; do act $s_ stop >/dev/null; api -X DELETE $H/api/services/$s_ >/dev/null; done
 gpus node1 '{"gpus":[]}' >/dev/null
+
+echo "== start at boot"
+gpus node3 '{"gpus":["gpu A"]}' >/dev/null
+check "start at boot refused for a GPU service" test "$(code -X PUT $H/api/services/bootg -d '{"node":"node3","cmd":"sleep 600","gpus":["gpu A"],"autostart":true}')" = 400
+put boot '{"node":"node3","cmd":"sleep 600","autostart":true}' >/dev/null
+for i in $(seq 40); do [ "$(state boot state)" = active ] && break; sleep 1; done
+check "hub starts an autostart service by itself" test "$(state boot state)" = active
+act boot stop >/dev/null; sleep 1
+docker exec $P-hub pkill -f 'servicehub --serve'; sleep 0.5
+docker exec -d $P-hub servicehub --serve --tls --listen 0.0.0.0 --key /data/hub.key --config /data/config.json; sleep 22
+check "...a manual stop survives a hub restart" test "$(state boot state)" = inactive
+docker restart $P-node3 >/dev/null
+for i in $(seq 60); do [ "$(state boot state)" = active ] && break; sleep 1; done
+check "...and it starts again after its node reboots" test "$(state boot state)" = active
+check "GPU start at boot allowed once enabled in settings" sh -c "curl -sk ${AUTH[*]@Q} -X PUT $H/api/settings -d '{\"unitPrefix\":\"svchub-\",\"autostartGPU\":true}' >/dev/null; test \$(curl -sk -o /dev/null -w '%{http_code}' ${AUTH[*]@Q} -X PUT $H/api/services/bootg -d '{\"node\":\"node3\",\"cmd\":\"sleep 600\",\"gpus\":[\"gpu A\"],\"autostart\":true}') = 200"
+api -X PUT $H/api/settings -d '{"unitPrefix":"svchub-","autostartGPU":false}' >/dev/null
+for s_ in boot bootg; do act $s_ stop >/dev/null; api -X DELETE $H/api/services/$s_ >/dev/null; done
+gpus node3 '{"gpus":[]}' >/dev/null
+
+echo "== port slots, templates, links, public view"
+check "default slots 20 x 9000/19000" test "$(api $H/api/state | jq_ "d['slots']['count'], d['slots']['publicBase'], d['slots']['internalBase']")" = "20 9000 19000"
+check "{{port}} without a slot rejected" test "$(code -X PUT $H/api/services/web -d '{"node":"node1","cmd":"sleep {{port}}"}')" = 400
+check "unknown variable rejected" test "$(code -X PUT $H/api/services/web -d '{"node":"node1","cmd":"sleep {{nope}}"}')" = 400
+check "slot out of range rejected" test "$(code -X PUT $H/api/services/web -d '{"node":"node1","slot":21,"cmd":"true"}')" = 400
+check "built-in variable can't be redefined" test "$(code -X PUT $H/api/services/web -d '{"node":"node1","cmd":"true","vars":{"port":"1"}}')" = 400
+put web '{"node":"node1","slot":3,"vars":{"dir":"/tmp"},"cmd":"/usr/bin/python3 -m http.server {{port}} --bind 127.0.0.1 --directory {{dir}}","ready":{"tcp":"{{port}}","timeout":20},"stopped":{"tcp":"{{port}}"}}' >/dev/null
+r=$(act web start?wait=1)
+check "templated service starts and its {{port}} ready check passes" test "$(echo "$r" | jq_ "d['ok'], d['status']['health']")" = "True ready"
+check "...it listens on 127.0.0.1:19003" test "$(on node1 curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19003/)" = 200
+check "...the unit got the expanded command" sh -c "docker exec $P-node1 systemctl show -p ExecStart svchub-web.service | grep -q -- '--directory /tmp'"
+check "...its link is the slot's public port" test "$(api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='web'][0]['link']")" = "https://node1:9003/"
+check "tcp check stored as the template" test "$(api $H/api/state | jq_ "[s for s in d['services'] if s['name']=='web'][0]['ready']['tcp']")" = "{{port}}"
+check "slot taken on the same node rejected" test "$(code -X PUT $H/api/services/web2 -d '{"node":"node1","slot":3,"cmd":"true"}')" = 400
+check "same slot on another node is fine" test "$(code -X PUT $H/api/services/web2 -d '{"node":"node2","slot":3,"cmd":"sleep 600"}')" = 200
+check "link with a slot" test "$(code -X PUT $H/api/links/app -d '{"node":"node1","slot":2,"description":"permanent app"}')" = 200
+check "...reserves it" test "$(code -X PUT $H/api/services/web3 -d '{"node":"node1","slot":2,"cmd":"true"}')" = 400
+check "link with a URL" test "$(code -X PUT $H/api/links/docs -d '{"url":"https://example.com/docs"}')" = 200
+check "link needs a slot or a URL" test "$(code -X PUT $H/api/links/bad -d '{"node":"node1"}')" = 400
+check "links listed with their address" test "$(api $H/api/state | jq_ "[(l['name'], l['href']) for l in d['links']]")" = "[('app', 'https://node1:9002/'), ('docs', 'https://example.com/docs')]"
+pub=$(curl -sk $H/api/state)
+check "public view lists services with links" test "$(echo "$pub" | jq_ "[s['link'] for s in d['services'] if s['name']=='web'][0]")" = "https://node1:9003/"
+check "...and links" test "$(echo "$pub" | jq_ "len(d['links'])")" = 2
+check "...but no commands, env, users or settings" test "$(echo "$pub" | jq_ "any(k in s for s in d['services'] for k in ('cmd','env','user','workdir','vars','ready')) or 'defaults' in d or 'unitPrefix' in d")" = False
+check "public view can't start services" test "$(curl -sk -o /dev/null -w '%{http_code}' -X POST $H/api/services/web/stop)" = 401
+check "settings: overlapping slot ranges rejected" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"svchub-","slots":{"count":20,"publicBase":9000,"internalBase":9010}}')" = 400
+check "settings: shrinking below a used slot refused" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"svchub-","slots":{"count":2}}')" = 409
+act web stop >/dev/null
+for s_ in web web2; do api -X DELETE $H/api/services/$s_ >/dev/null; done
+for l_ in app docs; do api -X DELETE $H/api/links/$l_ >/dev/null; done
 
 echo "== node outages"
 docker restart $P-node3 >/dev/null; sleep 4

@@ -27,7 +27,7 @@ on "$HUB" "python3 - '$node' '$addr:$AGENT_PORT' '$agentpub' '$HUB_DIR/config.js
 import json, os, sys
 node, addr, pub, p = sys.argv[1:5]
 c = json.load(open(p)) if os.path.exists(p) else {}
-c.setdefault("nodes", {})[node] = {"addr": addr, "pubkey": pub}
+c.setdefault("nodes", {}).setdefault(node, {}).update({"addr": addr, "pubkey": pub})  # keeps other fields (gpus)
 c.setdefault("services", {})
 open(p + ".tmp", "w").write(json.dumps(c, indent=2) + "\n"); os.replace(p + ".tmp", p)
 PY
