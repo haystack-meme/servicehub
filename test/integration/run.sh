@@ -208,6 +208,34 @@ api -X PUT $H/api/settings -d '{"unitPrefix":"svchub-"}' >/dev/null
 api -X DELETE $H/api/services/pfx >/dev/null
 act par start >/dev/null   # for the node reboot test below
 
+echo "== GPU conflicts"
+gpus() { api -X PUT $H/api/nodes/$1/gpus -d "$2"; }
+check "node GPUs saved" test "$(gpus node1 '{"gpus":["gpu A","gpu B"]}' | jq_ "d['gpus']")" = "['gpu A', 'gpu B']"
+check "GPUs shown in state" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node1'][0]['gpus']")" = "['gpu A', 'gpu B']"
+check "unknown GPU rejected" test "$(code -X PUT $H/api/services/ga -d '{"node":"node1","cmd":"sleep 600","gpus":["gpu C"]}')" = 400
+put ga   '{"node":"node1","cmd":"sleep 600","gpus":["gpu A"]}' >/dev/null
+put gb   '{"node":"node1","cmd":"sleep 600","gpus":["gpu B"]}' >/dev/null
+put gab  '{"node":"node1","cmd":"sleep 600","gpus":["gpu A","gpu B"]}' >/dev/null
+put gnone '{"node":"node1","cmd":"sleep 600"}' >/dev/null
+check "removing a GPU in use refused" test "$(code -X PUT $H/api/nodes/node1/gpus -d '{"gpus":["gpu A"]}')" = 409
+act ga start >/dev/null; act gb start >/dev/null; act gnone start >/dev/null
+check "services on different GPUs run together" test "$(state ga state) $(state gb state)" = "active active"
+r=$(act gab start)
+check "start stops every service sharing a GPU" test "$(echo "$r" | jq_ "d['stopped']")" = "['ga', 'gb']"
+check "...they are stopped, it runs" test "$(state ga state) $(state gb state) $(state gab state)" = "inactive inactive active"
+check "...a service without GPUs is left alone" test "$(state gnone state)" = active
+check "start of a running service stops nothing" test "$(act gab start | jq_ "d.get('stopped')")" = None
+r=$(act ga start)
+check "start the other way round" test "$(echo "$r" | jq_ "d['stopped']") $(state gab state)" = "['gab'] inactive"
+r=$(act gb restart)
+check "restart with nothing sharing stops nothing" test "$(echo "$r" | jq_ "d['ok'], d.get('stopped')")" = "True None"
+check "stop does not touch others" test "$(act gb stop | jq_ "d.get('stopped')") $(state ga state)" = "None active"
+act gb start >/dev/null; act gab start >/dev/null; act ga start >/dev/null; act gb start >/dev/null
+r=$(act gab restart)
+check "restart stops the sharing services too" test "$(echo "$r" | jq_ "d['stopped']") $(state gab state)" = "['ga', 'gb'] active"
+for s_ in ga gb gab gnone; do act $s_ stop >/dev/null; api -X DELETE $H/api/services/$s_ >/dev/null; done
+gpus node1 '{"gpus":[]}' >/dev/null
+
 echo "== node outages"
 docker restart $P-node3 >/dev/null; sleep 4
 check "agent back after node reboot" test "$(api $H/api/state | jq_ "[n for n in d['nodes'] if n['name']=='node3'][0]['online']")" = True

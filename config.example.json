@@ -5,13 +5,14 @@
     "properties": { "After": "network-online.target" }
   },
   "nodes": {
-    "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…filled in by deploy/install-agent.sh…" },
+    "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…filled in by deploy/install-agent.sh…", "gpus": ["GPU 0", "GPU 1"] },
     "pi":      { "addr": "192.168.1.30:8701", "pubkey": "shk1:…" }
   },
   "services": {
     "llama": {
       "node": "gpu-box",
       "description": "llama.cpp server on :8080",
+      "gpus": ["GPU 0", "GPU 1"],
       "cmd": "/opt/llama.cpp/bin/llama-server -m /models/model.gguf --host 0.0.0.0 --port 8080",
       "workdir": "/home/alice"
     },

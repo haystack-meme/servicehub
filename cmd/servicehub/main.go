@@ -34,8 +34,9 @@ import (
 var webFS embed.FS
 
 type Node struct {
-	Addr   string `json:"addr"`
-	Pubkey string `json:"pubkey"`
+	Addr   string   `json:"addr"`
+	Pubkey string   `json:"pubkey"`
+	GPUs   []string `json:"gpus,omitempty"` // names of the node's GPUs, for services to claim
 }
 
 type Service struct {
@@ -50,6 +51,7 @@ type Service struct {
 	Properties  map[string]string `json:"properties,omitempty"`
 	Ready       *proto.Check      `json:"ready,omitempty"`   // fully started when this passes
 	Stopped     *proto.Check      `json:"stopped,omitempty"` // fully stopped when this passes
+	GPUs        []string          `json:"gpus,omitempty"`    // GPUs of its node it uses; services sharing one never run together
 }
 
 func checkSecs(c *proto.Check, def int) int {
@@ -174,6 +176,7 @@ func runHub(addr string, port int, keyPath, cfgPath, authPath string, to tlsOpts
 	mux.HandleFunc("GET /api/settings", h.apiGetSettings)
 	mux.HandleFunc("PUT /api/settings", h.apiPutSettings)
 	mux.HandleFunc("PUT /api/services/{name}", h.apiPut)
+	mux.HandleFunc("PUT /api/nodes/{name}/gpus", h.apiNodeGPUs)
 	mux.HandleFunc("DELETE /api/services/{name}", h.apiDelete)
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(sub))
@@ -276,7 +279,61 @@ func (h *Hub) validate(c *Config, name string, s Service) error {
 	if strings.TrimSpace(s.Cmd) == "" {
 		return errors.New("command is empty")
 	}
+	have := map[string]bool{}
+	for _, g := range c.Nodes[s.Node].GPUs {
+		have[g] = true
+	}
+	seen := map[string]bool{}
+	for _, g := range s.GPUs {
+		if !have[g] {
+			return fmt.Errorf("node %s has no GPU %q", s.Node, g)
+		}
+		if seen[g] {
+			return fmt.Errorf("GPU %q listed twice", g)
+		}
+		seen[g] = true
+	}
 	return nil
+}
+
+// gpuConflicts lists the other services on the same node that share a GPU with
+// name (sorted), and which GPUs they share.
+func gpuConflicts(c *Config, name string) []gpuConflict {
+	s := c.Services[name]
+	mine := map[string]bool{}
+	for _, g := range s.GPUs {
+		mine[g] = true
+	}
+	var out []gpuConflict
+	for other, o := range c.Services {
+		if other == name || o.Node != s.Node {
+			continue
+		}
+		var shared []string
+		for _, g := range o.GPUs {
+			if mine[g] {
+				shared = append(shared, g)
+			}
+		}
+		if len(shared) > 0 {
+			out = append(out, gpuConflict{other, shared})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+type gpuConflict struct {
+	Name string
+	GPUs []string
+}
+
+func isRunning(st proto.Status) bool {
+	switch st.State {
+	case "active", "activating", "reloading", "deactivating":
+		return true
+	}
+	return false
 }
 
 // ---- agent client ----
@@ -346,6 +403,7 @@ func (h *Hub) call(ctx context.Context, n Node, method, path string, body any, o
 type nodeView struct {
 	Name   string      `json:"name"`
 	Addr   string      `json:"addr"`
+	GPUs   []string    `json:"gpus"`
 	Online bool        `json:"online"`
 	Error  string      `json:"error,omitempty"`
 	Info   *proto.Info `json:"info,omitempty"`
@@ -389,7 +447,7 @@ func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
 	var wg sync.WaitGroup
 	nodes := make([]nodeView, 0, len(c.Nodes))
 	for name, n := range c.Nodes {
-		nodes = append(nodes, nodeView{Name: name, Addr: n.Addr})
+		nodes = append(nodes, nodeView{Name: name, Addr: n.Addr, GPUs: append([]string{}, n.GPUs...)})
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
 	online := map[string]bool{}
@@ -470,6 +528,20 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Starting a GPU service stops the services that share its GPUs first.
+	// Lock order: the node's GPU lock, then this service, then the others,
+	// so two such starts on one node can't deadlock or both win.
+	var conflicts []gpuConflict
+	if action != "stop" && len(s.GPUs) > 0 {
+		g, _ := h.opLocks.LoadOrStore("gpu@"+s.Node, &sync.Mutex{})
+		g.(*sync.Mutex).Lock()
+		defer g.(*sync.Mutex).Unlock()
+		if c, err := h.load(); err == nil { // re-read: the config may have changed while waiting
+			if _, ok := c.Services[name]; ok {
+				conflicts = gpuConflicts(c, name)
+			}
+		}
+	}
 	m, _ := h.opLocks.LoadOrStore(name, &sync.Mutex{})
 	m.(*sync.Mutex).Lock()
 	defer m.(*sync.Mutex).Unlock()
@@ -481,8 +553,36 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 	if wait {
 		budget += time.Duration(readySecs+30) * time.Second
 	}
+	for _, o := range conflicts {
+		budget += 16*time.Minute + time.Duration(checkSecs(c.Services[o.Name].Stopped, 30))*time.Second
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
+
+	var stopped []string
+	if len(conflicts) > 0 {
+		var cur proto.Status
+		_, _, err := h.call(ctx, n, "GET", "/v1/units/"+name, nil, &cur)
+		if err != nil {
+			writeJSON(w, 502, errBody(err))
+			return
+		}
+		if action == "restart" || !isRunning(cur) { // an already-running start changes nothing
+			for _, o := range conflicts {
+				ok, err := h.stopConflict(ctx, n, o.Name)
+				if err != nil {
+					log.Printf("%s %s@%s: could not stop %s (shares %s): %v", action, name, s.Node, o.Name, strings.Join(o.GPUs, ", "), err)
+					writeJSON(w, 502, map[string]any{"ok": false, "stopped": stopped,
+						"error": fmt.Sprintf("could not stop %s, which shares %s: %v", o.Name, strings.Join(o.GPUs, ", "), err)})
+					return
+				}
+				if ok {
+					log.Printf("%s %s@%s: stopped %s first (shares %s)", action, name, s.Node, o.Name, strings.Join(o.GPUs, ", "))
+					stopped = append(stopped, o.Name)
+				}
+			}
+		}
+	}
 	var res proto.Result
 	do := func(act string) (int, error) {
 		var body any
@@ -514,7 +614,100 @@ func (h *Hub) apiAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("%s %s@%s: ok=%v %s", action, name, s.Node, res.OK, res.Error)
+	res.Stopped = stopped
 	writeJSON(w, code, res)
+}
+
+// stopConflict stops another service if it is running; reports whether it did.
+func (h *Hub) stopConflict(ctx context.Context, n Node, other string) (bool, error) {
+	m, _ := h.opLocks.LoadOrStore(other, &sync.Mutex{})
+	m.(*sync.Mutex).Lock()
+	defer m.(*sync.Mutex).Unlock()
+	var st proto.Status
+	if _, _, err := h.call(ctx, n, "GET", "/v1/units/"+other, nil, &st); err != nil {
+		return false, err
+	}
+	if !isRunning(st) {
+		return false, nil
+	}
+	var res proto.Result
+	_, code, err := h.call(ctx, n, "POST", "/v1/units/"+other+"/stop", nil, &res)
+	if err != nil {
+		return false, err
+	}
+	if !res.OK {
+		if res.Error == "" {
+			res.Error = fmt.Sprintf("agent returned %d", code)
+		}
+		return false, errors.New(res.Error)
+	}
+	return true, nil
+}
+
+// apiNodeGPUs: PUT /api/nodes/{name}/gpus {"gpus":["RTX 4090",…]} names a node's GPUs.
+func (h *Hub) apiNodeGPUs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var body struct {
+		GPUs []string `json:"gpus"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		writeJSON(w, 400, errBody(err))
+		return
+	}
+	gpus := []string{}
+	seen := map[string]bool{}
+	for _, g := range body.GPUs {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if len(g) > 64 || strings.ContainsAny(g, "\n\r\t") {
+			writeJSON(w, 400, errBody(fmt.Errorf("GPU name %q: one line, at most 64 characters", g)))
+			return
+		}
+		if seen[g] {
+			writeJSON(w, 400, errBody(fmt.Errorf("GPU %q listed twice", g)))
+			return
+		}
+		seen[g] = true
+		gpus = append(gpus, g)
+	}
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	c, err := h.load()
+	if err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	nd, ok := c.Nodes[name]
+	if !ok {
+		writeJSON(w, 404, errBody(fmt.Errorf("no node %q", name)))
+		return
+	}
+	var inUse []string
+	for sn, s := range c.Services {
+		if s.Node != name {
+			continue
+		}
+		for _, g := range s.GPUs {
+			if !seen[g] {
+				inUse = append(inUse, fmt.Sprintf("%s (used by %s)", g, sn))
+			}
+		}
+	}
+	if len(inUse) > 0 {
+		sort.Strings(inUse)
+		writeJSON(w, 409, errBody(fmt.Errorf("can't remove %s; untick it in those services first", strings.Join(inUse, ", "))))
+		return
+	}
+	nd.GPUs = gpus
+	c.Nodes[name] = nd
+	if err := h.save(c); err != nil {
+		writeJSON(w, 500, errBody(err))
+		return
+	}
+	log.Printf("node %s GPUs: %s", name, strings.Join(gpus, ", "))
+	writeJSON(w, 200, map[string]any{"ok": true, "gpus": gpus})
 }
 
 func (h *Hub) apiGetSettings(w http.ResponseWriter, r *http.Request) {

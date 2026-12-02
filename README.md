@@ -107,12 +107,13 @@ UI edits the same file.
 {
   "settings": { "unitPrefix": "svchub-" },
   "defaults": { "user": "alice", "groups": "render video", "properties": { "After": "network-online.target" } },
-  "nodes":    { "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…" } },
+  "nodes":    { "gpu-box": { "addr": "192.168.1.20:8701", "pubkey": "shk1:…", "gpus": ["RTX 4090", "RX 7800 XT"] } },
   "services": {
     "llama": {
       "node": "gpu-box",
       "description": "llama.cpp on :8080",
       "url": ":8080",
+      "gpus": ["RTX 4090", "RX 7800 XT"],
       "cmd": "/opt/llama.cpp/bin/llama-server -m /models/model.gguf --port 8080",
       "workdir": "/home/alice",
       "user": "alice", "groups": "render video",
@@ -134,6 +135,9 @@ UI edits the same file.
   `:8080` or `:8080/path` means that port on the service's node, or give a full `http(s)://` URL.
 - `user` is required, per service or in `defaults`. `workdir` defaults to that
   user's home. `properties` are passed to `systemd-run -p`.
+- `nodes.<name>.gpus` (optional, also in the UI: **GPUs** on a node's card)
+  names the node's GPUs, any names you like. A service's `gpus` lists the
+  ones it uses (checkboxes in its edit dialog). See [GPU sharing](#gpu-sharing).
 - Per-service values override `defaults`; `env` and `properties` are merged.
 - Changes apply on the next start or restart.
 
@@ -216,16 +220,39 @@ servicehub --serve [--port 8700] [--listen 127.0.0.1] [--key hub.key] [--config 
            [--tls] [--tls-cert cert.pem --tls-key key.pem]
 ```
 
+## GPU sharing
+
+Two services on the same node that use the same GPU can't run together: the
+second one would run out of memory, or slow both down. So starting (or
+restarting) a service first stops every running service on its node that
+shares one of its GPUs, waiting until each is fully stopped (including its
+stopped check), and only then starts it. Services without `gpus`, and
+services on other nodes, are never touched; starting a service that is
+already running stops nothing.
+
+The web UI lists what will be stopped and asks first. The API just does it
+and says what it stopped:
+
+```sh
+$ curl -k -X POST 'https://hub-host:8700/api/services/image-gen/start?wait=1'
+{"ok":true,"stopped":["llama"],"status":{…}}
+```
+
+If a service can't be stopped, the start is cancelled (`"ok": false`,
+`"stopped"` lists the ones stopped before it). A node's GPU can only be
+removed while no service uses it.
+
 ## Hub API
 
 | | |
 |---|---|
 | `GET /api/state` | nodes (online, load, memory, uptime) and services with live state |
-| `POST /api/services/{name}/start\|stop\|restart[?wait=1]` | `wait=1`: return once ready |
+| `POST /api/services/{name}/start\|stop\|restart[?wait=1]` | `wait=1`: return once ready; start/restart first stop services sharing a GPU (`"stopped": [...]`) |
 | `GET /api/services/{name}/wait?for=ready\|stopped&timeout=300` | block until ready / fully stopped |
 | `GET /api/services/{name}/logs?lines=300` | journal output (text) |
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |
+| `PUT /api/nodes/{name}/gpus` `{"gpus": ["RTX 4090", …]}` | name a node's GPUs (see [GPU sharing](#gpu-sharing)) |
 | `GET /api/hub` | version and hub public key |
 | `GET /api/settings`, `PUT /api/settings` `{"unitPrefix": "svchub-"}` | hub settings |
 | `GET /api/auth` | `{passwordSet, loggedIn}` |

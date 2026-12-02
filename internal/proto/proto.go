@@ -115,4 +115,5 @@ type Result struct {
 	Already bool   `json:"already,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Status  *Status `json:"status,omitempty"`
+	Stopped []string `json:"stopped,omitempty"` // hub only: services stopped first because they share a GPU
 }

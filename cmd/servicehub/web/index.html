@@ -101,6 +101,13 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 #login p { color: var(--muted); margin: 0 0 16px; }
 #login .btn { width: 100%; margin-top: 14px; padding: 9px; }
 .hidden { display: none !important; }
+.gpus { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.gpu { font-size: 11.5px; padding: 1px 7px; border-radius: 5px; background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); white-space: nowrap; }
+.node .gpurow { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12.5px; }
+.node .gpurow .gpus { margin-top: 0; flex: 1; }
+.gpuchecks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.gpuchecks label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; }
+.gpuchecks input { width: auto; }
 @media (max-width: 760px) {
   header, main { padding-left: 16px; padding-right: 16px; }
   .hide-sm { display: none; }
@@ -153,6 +160,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
         <div><label>Extra groups <small>space separated; empty: hub default</small></label><input name="groups"></div>
         <div></div>
       </div>
+      <label>GPUs <small>the ones it uses; starting it stops the other services that use any of them</small></label>
+      <div class="gpuchecks" id="gpuchecks"></div>
       <label>Ready check <small>when is it fully started? runs on the node; e.g. http <code>:8080/health</code>, tcp <code>8080</code>, or a script (exit 0 = ready)</small></label>
       <div class="chk"><select name="readyType"><option value="">none</option><option value="http">HTTP 2xx/3xx</option><option value="tcp">TCP port open</option><option value="cmd">script</option></select>
         <input name="readyVal" placeholder=":8080/health"><input name="readyTimeout" type="number" min="1" placeholder="120 s" title="timeout in seconds"></div>
@@ -215,6 +224,22 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
     <div class="formerr" id="keyerr"></div>
     <table style="margin-top:6px"><thead><tr><th>Name</th><th>Key</th><th class="hide-sm">Created</th><th>Last used</th><th></th></tr></thead><tbody id="keylist"></tbody></table>
   </div>
+</dialog>
+
+<dialog id="nodegpus">
+  <form id="gpuform">
+    <div class="hd"><h3 id="gputitle">GPUs</h3></div>
+    <div class="bd">
+      <label>GPUs on this node <small>one per line, any name you like (e.g. RTX 4090)</small></label>
+      <textarea name="gpus" rows="4" placeholder="RTX 4090&#10;RX 7800 XT"></textarea>
+      <p class="meta" style="margin:8px 0 0">Services tick the GPUs they use. Two services that share a GPU never run at the same time: starting one stops the other first.</p>
+      <div class="formerr" id="gpuerr"></div>
+    </div>
+    <div class="ft">
+      <button type="button" class="btn" onclick="this.closest('dialog').close()">Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="settings">
@@ -283,6 +308,8 @@ function renderNodes() {
           <span>uptime</span><span>${fmtDur(i.uptimeSec)}</span>
           <span>agent</span><span>v${esc(i.version)}</span>
         </div>` : `<div class="err">${esc(n.error || 'offline')}</div>`}
+      <div class="gpurow"><div class="gpus">${(n.gpus || []).map(g => `<span class="gpu">${esc(g)}</span>`).join('') || '<span style="color:var(--muted)">no GPUs listed</span>'}</div>
+        <button class="btn sm" data-gpus="${esc(n.name)}">GPUs</button></div>
     </div>`;
   }).join('');
 }
@@ -310,7 +337,7 @@ function renderServices() {
     const reachable = !!st && !b;
     return `<tr>
       <td><div class="svc-name">${esc(s.name)}${s.link && running ? ` <a class="open" href="${esc(s.link)}" target="_blank" rel="noopener" title="${esc(s.link)}">Open ↗</a>` : ''}</div>${s.description ? `<div class="svc-desc">${esc(s.description)}</div>` : ''}</td>
-      <td><span class="pill">${esc(s.node)}</span></td>
+      <td><span class="pill">${esc(s.node)}</span>${(s.gpus || []).length ? `<div class="gpus">${s.gpus.map(g => `<span class="gpu">${esc(g)}</span>`).join('')}</div>` : ''}</td>
       <td><span class="badge ${cls}">${badge}</span>${meta ? `<div class="meta">${meta}</div>` : ''}</td>
       <td class="hide-sm"><div class="cmd" title="${esc(s.cmd)}">${esc(s.cmd)}</div></td>
       <td><div class="actions">
@@ -338,12 +365,26 @@ async function refresh() {
   finally { loading = false; }
 }
 
+const isRunning = (s) => ['active', 'activating', 'reloading', 'deactivating'].includes(s.status?.state);
+// running services on the same node that share a GPU with name
+function gpuConflicts(name) {
+  const s = state.services.find(x => x.name === name);
+  if (!s || !(s.gpus || []).length) return [];
+  return state.services.filter(o => o.name !== name && o.node === s.node && isRunning(o))
+    .map(o => ({ name: o.name, gpus: (o.gpus || []).filter(g => s.gpus.includes(g)) }))
+    .filter(o => o.gpus.length);
+}
+
 async function action(name, act) {
+  const others = act === 'stop' ? [] : gpuConflicts(name);
+  others.forEach(o => busy.add(o.name));
   busy.add(name); renderServices();
   try {
     const r = await api('POST', `/api/services/${name}/${act}`);
-    toast(r.already ? `${name} is already running` : `${name}: ${act} ok`);
+    const pre = (r.stopped || []).length ? `stopped ${r.stopped.join(', ')}, then ` : '';
+    toast(r.already ? `${name} is already running` : `${name}: ${pre}${act} ok`);
   } catch (e) { toast(`${name}: ${act} failed: ${e.message}`, true); }
+  others.forEach(o => busy.delete(o.name));
   busy.delete(name);
   await refresh();
 }
@@ -394,6 +435,15 @@ function openEdit(name) {
   f.cmd.value = s.cmd || '';
   f.workdir.value = s.workdir || ''; f.user.value = s.user || ''; f.groups.value = s.groups || '';
   f.env.value = kvToText(s.env); f.properties.value = kvToText(s.properties);
+  const gpuBoxes = (keep) => {
+    const n = state.nodes.find(x => x.name === f.node.value);
+    const gs = n?.gpus || [];
+    $('#gpuchecks').innerHTML = gs.length
+      ? gs.map(g => `<label><input type="checkbox" name="gpu" value="${esc(g)}" ${keep.includes(g) ? 'checked' : ''}>${esc(g)}</label>`).join('')
+      : `<span class="meta" style="margin:0">No GPUs listed for this node (use the GPUs button on its card).</span>`;
+  };
+  gpuBoxes(s.gpus || []);
+  f.node.onchange = () => gpuBoxes([]);
   for (const k of ['ready', 'stopped']) {
     const c = s[k] || {};
     const t = c.http ? 'http' : c.tcp ? 'tcp' : c.cmd ? 'cmd' : '';
@@ -419,6 +469,8 @@ $('#editform').addEventListener('submit', async (ev) => {
       groups: f.groups.value.trim() || undefined,
       env: textToKv(f.env.value), properties: textToKv(f.properties.value),
     };
+    const gpus = [...f.querySelectorAll('input[name=gpu]:checked')].map(x => x.value);
+    if (gpus.length) body.gpus = gpus;
     for (const k of ['ready', 'stopped']) {
       const t = f[k + 'Type'].value, v = f[k + 'Val'].value.trim();
       if (!t) continue;
@@ -519,6 +571,26 @@ $('#keylist').addEventListener('click', async (ev) => {
 });
 $('#keys').addEventListener('close', () => { $('#newkeyval').value = ''; });
 
+// ---- node GPUs ----
+let gpuNode = null;
+$('#nodes').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-gpus]');
+  if (!b) return;
+  gpuNode = b.dataset.gpus;
+  const n = state.nodes.find(x => x.name === gpuNode);
+  $('#gputitle').textContent = `GPUs on ${gpuNode}`;
+  $('#gpuform').gpus.value = (n?.gpus || []).join('\n');
+  $('#gpuerr').textContent = '';
+  $('#nodegpus').showModal();
+});
+$('#gpuform').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    await api('PUT', `/api/nodes/${gpuNode}/gpus`, { gpus: ev.target.gpus.value.split('\n').map(x => x.trim()).filter(Boolean) });
+    $('#nodegpus').close(); toast(`GPUs on ${gpuNode} saved`); refresh();
+  } catch (e) { $('#gpuerr').textContent = e.message; }
+});
+
 // ---- settings ----
 function previewPrefix() {
   const p = $('#setform').unitPrefix.value;
@@ -557,12 +629,16 @@ $('#svcs').addEventListener('click', (ev) => {
   if (act === 'logs') openLogs(n);
   else if (act === 'edit') openEdit(n);
   else if (act === 'stop' && !confirm(`Stop ${n}?`)) return;
-  else action(n, act);
+  else {
+    const others = act === 'stop' ? [] : gpuConflicts(n);
+    if (others.length && !confirm(`${act === 'restart' ? 'Restarting' : 'Starting'} ${n} will first stop:\n\n${others.map(o => `• ${o.name} (shares ${o.gpus.join(', ')})`).join('\n')}\n\nContinue?`)) return;
+    action(n, act);
+  }
 });
 $('#new').onclick = () => openEdit(null);
 $('#refresh').onclick = refresh;
 loadAuth().then(refresh, refresh);
-setInterval(() => { if (!document.hidden && !$('#edit').open && !$('#login').classList.contains('show')) refresh(); }, 4000);
+setInterval(() => { if (!document.hidden && !$('#edit').open && !$('#nodegpus').open && !$('#login').classList.contains('show')) refresh(); }, 4000);
 </script>
 </body>
 </html>
