@@ -81,6 +81,7 @@ Settings for the scripts go in `local.env` (gitignored):
 | `HUB_PORT` / `HUB_LISTEN` | `8700` / `0.0.0.0` | web UI address |
 | `HUB_TLS` | `1` | `1` = HTTPS with a self-signed certificate, `0` = plain HTTP |
 | `HUB_ARGS` | – | extra hub flags, e.g. `--trust-proxy` behind a reverse proxy on the same host |
+| `NGINX_TLS_CERT` / `NGINX_TLS_KEY` | `/etc/ssl/servicehub/server.{crt,key}` | certificate for `install-nginx.sh` (same path on every node) |
 | `AGENT_PORT` | `8701` | agent port |
 | `HUB_UNIT` / `AGENT_UNIT` | `servicehub` / `servicehub-agent` | names of the hub's and agents' own units |
 
@@ -233,11 +234,26 @@ on `publicBase + N` (default 9001-9020, HTTPS) and forwarded to
 listens with plain HTTP that never leaves the machine. The proxy config never
 changes; moving a service is a dropdown in its edit dialog.
 
+The nginx config lives in [`deploy/nginx/`](deploy/nginx) and is the same
+on every node:
+
+| file | installed as | |
+|---|---|---|
+| `default-site.conf` | `sites-available/default` | plain http anywhere → https; welcome page on 443 |
+| `servicehub-slots.conf` | `conf.d/servicehub-slots.conf` | the slots (made by `deploy/nginx-slots.sh [COUNT PUBLIC_BASE INTERNAL_BASE]`) |
+| `servicehub-hub.conf` | `conf.d/servicehub-hub.conf`, **hub node only** | Service Hub on 443 (hub on 127.0.0.1:8700) |
+
+They take the certificate from `snippets/servicehub-tls.conf`, the one file
+the installer writes per node (`NGINX_TLS_CERT` / `NGINX_TLS_KEY` in
+`local.env`, default `/etc/ssl/servicehub/server.{crt,key}`):
+
 ```sh
-# on every node (nginx >= 1.25.1), with that machine's certificate:
-deploy/nginx-slots.sh /etc/ssl/my.crt /etc/ssl/my.key > /etc/nginx/conf.d/servicehub-slots.conf
-nginx -t && systemctl reload nginx
+deploy/install-nginx.sh node1          # every node (nginx >= 1.25.1)
+deploy/install-nginx.sh hub-host --hub # the hub's node: also the hub on 443
 ```
+
+If the new config fails `nginx -t`, the installer puts the previous files
+back and reloads nothing.
 
 The generated servers allow long requests (1 h), stream without buffering
 (server-sent events, live logs, token streams), pass WebSockets, accept 2 GB
@@ -267,8 +283,8 @@ Unknown variables, or `{{port}}` without a slot, are rejected when you save.
 A slot can be held by one service (or link) per node. A slotted service
 links to `https://<node>:<publicPort>/` unless it sets `url` (a `/path` there
 means that path on its public port). Slot count, bases and scheme are under
-**Settings** (`settings.slots`); if you change them, regenerate the proxy
-config.
+**Settings** (`settings.slots`); if you change them, regenerate
+`deploy/nginx/servicehub-slots.conf` with `deploy/nginx-slots.sh` and reinstall it.
 
 **Links** are web interfaces that aren't hub services (a permanent app, the
 hub itself): `"links": {"wiki": {"node": "pi", "slot": 2}}` or
@@ -284,7 +300,8 @@ environments, users, paths and settings are only shown after logging in,
 and every change (start, stop, edit, settings, keys) needs the login. Put
 the hub behind your proxy as well by giving it a slot: run it with
 `--listen 127.0.0.1 --port <internal port> --trust-proxy` (in `local.env`:
-`HUB_PORT`, `HUB_LISTEN=127.0.0.1`, `HUB_TLS=0`, `HUB_ARGS=--trust-proxy`), so
+`HUB_PORT`, `HUB_LISTEN=127.0.0.1`, `HUB_TLS=0`, `HUB_ARGS=--trust-proxy`; with
+`install-nginx.sh --hub` and `HUB_PORT=8700` it becomes the node's https site), so
 it takes the client address (login rate limits, logs) and scheme (secure
 cookies) from the proxy's `X-Forwarded-For`/`-Proto` headers, and add a link
 for it.
