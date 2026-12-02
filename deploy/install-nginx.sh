@@ -8,7 +8,8 @@
 #   deploy/install-nginx.sh <ssh-host> [--hub]
 #
 # Needs nginx >= 1.25.1 on the node. If the new config fails `nginx -t`, the
-# previous files are put back and nothing is reloaded.
+# previous files are put back and nothing is reloaded. The temporary copy of
+# the previous files is removed either way.
 set -eu
 . "$(dirname "$0")/common.sh"
 host=${1:?usage: $0 <ssh-host> [--hub]}; hub=${2:-}
@@ -33,11 +34,13 @@ if [ '$hub' = --hub ]; then sudo install -m 644 /tmp/svchub-servicehub-hub.conf 
 rm -f /tmp/svchub-*
 if sudo nginx -t 2>/tmp/svchub-nginx-t; then
   sudo systemctl enable -q nginx; sudo systemctl reload nginx 2>/dev/null || sudo systemctl restart nginx
+  sudo rm -rf \$b
   echo \"\$(hostname): nginx config installed$( [ "$hub" = --hub ] && echo ' (with the hub on 443)')\"
 else
   cat /tmp/svchub-nginx-t >&2
   sudo rm -f /etc/nginx/conf.d/servicehub-hub.conf
   for f in sites-available/default conf.d/servicehub-slots.conf conf.d/servicehub-hub.conf snippets/servicehub-tls.conf; do
     s=\$b/\$(echo \$f | tr / _); [ -e \$s ] && sudo cp -a \$s /etc/nginx/\$f || true; done
+  sudo rm -rf \$b
   echo 'nginx -t failed: previous config restored, nothing reloaded' >&2; exit 1
 fi"
