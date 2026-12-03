@@ -37,9 +37,9 @@ const (
 )
 
 type authFile struct {
-	Salt   string `json:"salt"`
-	Iter   int    `json:"iter"`
-	Hash   string `json:"hash"`
+	Salt   string   `json:"salt"`
+	Iter   int      `json:"iter"`
+	Hash   string   `json:"hash"`
 	Secret string   `json:"secret"` // HMAC key for session cookies
 	Keys   []apiKey `json:"keys,omitempty"`
 }
@@ -56,10 +56,10 @@ type apiKey struct {
 }
 
 type Auth struct {
-	path string
-	mu   sync.RWMutex
-	a    *authFile // nil = no password set
-	pending []apiKey // keys while no password is set
+	path    string
+	mu      sync.RWMutex
+	a       *authFile // nil = no password set
+	pending []apiKey  // keys while no password is set
 
 	failMu sync.Mutex
 	fails  map[string][]time.Time // per-IP failed logins

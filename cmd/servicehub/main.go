@@ -4,8 +4,8 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/ed25519"
+	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -49,12 +49,12 @@ type Service struct {
 	Groups      string            `json:"groups,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Properties  map[string]string `json:"properties,omitempty"`
-	Ready       *CheckDef         `json:"ready,omitempty"`   // fully started when this passes
-	Stopped     *CheckDef         `json:"stopped,omitempty"` // fully stopped when this passes
-	Slot        int               `json:"slot,omitempty"`    // port slot on its node: {{port}} / {{publicPort}}
-	Vars        map[string]string `json:"vars,omitempty"`    // extra template variables
+	Ready       *CheckDef         `json:"ready,omitempty"`     // fully started when this passes
+	Stopped     *CheckDef         `json:"stopped,omitempty"`   // fully stopped when this passes
+	Slot        int               `json:"slot,omitempty"`      // port slot on its node: {{port}} / {{publicPort}}
+	Vars        map[string]string `json:"vars,omitempty"`      // extra template variables
 	Autostart   bool              `json:"autostart,omitempty"` // start it whenever its node has booted
-	GPUs        []string          `json:"gpus,omitempty"`    // GPUs of its node it uses; services sharing one never run together
+	GPUs        []string          `json:"gpus,omitempty"`      // GPUs of its node it uses; services sharing one never run together
 }
 
 func checkSecs(c *CheckDef, def int) int {
@@ -106,7 +106,7 @@ type Hub struct {
 	pub     ed25519.PublicKey
 	mu      sync.Mutex
 	clients map[string]*http.Client // key: addr|pubkey
-	prefix  atomic.Value             // current unit prefix (string), refreshed on every config load
+	prefix  atomic.Value            // current unit prefix (string), refreshed on every config load
 	opLocks sync.Map
 }
 
@@ -350,8 +350,6 @@ func isRunning(st proto.Status) bool {
 
 // ---- agent client ----
 
-
-
 func (h *Hub) client(n Node) (*http.Client, error) {
 	pub, err := keys.ParsePub(n.Pubkey)
 	if err != nil {
@@ -445,8 +443,8 @@ type serviceView struct {
 	Service
 	PublicPort int           `json:"publicPort,omitempty"`
 	Link       string        `json:"link,omitempty"` // resolved URL
-	Status *proto.Status `json:"status,omitempty"`
-	Error  string        `json:"error,omitempty"`
+	Status     *proto.Status `json:"status,omitempty"`
+	Error      string        `json:"error,omitempty"`
 }
 
 func (h *Hub) apiState(w http.ResponseWriter, r *http.Request) {
@@ -1079,4 +1077,3 @@ func logReq(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-

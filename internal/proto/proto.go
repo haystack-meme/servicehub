@@ -35,10 +35,11 @@ type Spec struct {
 
 // Check is a readiness (or stopped) probe, run by the agent on the node.
 // Exactly one of HTTP, TCP, Cmd is set.
-//   HTTP ":8080/health" (= http://127.0.0.1:8080/health) or a full URL:
-//        ready = answers 2xx/3xx; stopped = no answer
-//   TCP  8080: ready = port accepts connections; stopped = it doesn't
-//   Cmd  shell snippet run as the service user: exit 0 = ready / stopped
+//
+//	HTTP ":8080/health" (= http://127.0.0.1:8080/health) or a full URL:
+//	     ready = answers 2xx/3xx; stopped = no answer
+//	TCP  8080: ready = port accepts connections; stopped = it doesn't
+//	Cmd  shell snippet run as the service user: exit 0 = ready / stopped
 type Check struct {
 	HTTP     string `json:"http,omitempty"`
 	TCP      int    `json:"tcp,omitempty"`
@@ -99,22 +100,22 @@ type Status struct {
 }
 
 type Info struct {
-	Hostname   string   `json:"hostname"`
-	Version    string   `json:"version"`
-	UptimeSec  float64  `json:"uptimeSec"`
-	Load       [3]float64 `json:"load"`
-	MemTotal   uint64   `json:"memTotal"`
-	MemAvail   uint64   `json:"memAvail"`
-	CPUs       int      `json:"cpus"`
-	Running    []string `json:"running"` // active managed units
-	Prefix     string   `json:"prefix"`
-	BootID     string   `json:"bootId,omitempty"` // changes on every boot (agents 1.3+)
+	Hostname  string     `json:"hostname"`
+	Version   string     `json:"version"`
+	UptimeSec float64    `json:"uptimeSec"`
+	Load      [3]float64 `json:"load"`
+	MemTotal  uint64     `json:"memTotal"`
+	MemAvail  uint64     `json:"memAvail"`
+	CPUs      int        `json:"cpus"`
+	Running   []string   `json:"running"` // active managed units
+	Prefix    string     `json:"prefix"`
+	BootID    string     `json:"bootId,omitempty"` // changes on every boot (agents 1.3+)
 }
 
 type Result struct {
-	OK      bool   `json:"ok"`
-	Already bool   `json:"already,omitempty"`
-	Error   string `json:"error,omitempty"`
-	Status  *Status `json:"status,omitempty"`
+	OK      bool     `json:"ok"`
+	Already bool     `json:"already,omitempty"`
+	Error   string   `json:"error,omitempty"`
+	Status  *Status  `json:"status,omitempty"`
 	Stopped []string `json:"stopped,omitempty"` // hub only: services stopped first because they share a GPU
 }

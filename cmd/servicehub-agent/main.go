@@ -5,8 +5,8 @@ package main
 
 import (
 	"bufio"
-	"crypto/ed25519"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -216,11 +216,11 @@ func handleStart(w http.ResponseWriter, r *http.Request, name string) {
 	}
 	user := spec.User
 	props := map[string]string{
-		"WorkingDirectory":    def(spec.Workdir, "~"),
-		"Restart":             "on-failure",
-		"RestartSec":          "5",
-		"TimeoutStopSec":      "30",
-		"After":               "network-online.target",
+		"WorkingDirectory": def(spec.Workdir, "~"),
+		"Restart":          "on-failure",
+		"RestartSec":       "5",
+		"TimeoutStopSec":   "30",
+		"After":            "network-online.target",
 	}
 	if spec.Groups != "" {
 		props["SupplementaryGroups"] = spec.Groups
