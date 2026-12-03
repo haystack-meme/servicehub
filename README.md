@@ -242,6 +242,7 @@ on every node:
 | `default-site.conf` | `sites-available/default` | plain http anywhere → https; welcome page on 443 |
 | `servicehub-slots.conf` | `conf.d/servicehub-slots.conf` | the slots (made by `deploy/nginx-slots.sh [COUNT PUBLIC_BASE INTERNAL_BASE]`) |
 | `servicehub-hub.conf` | `conf.d/servicehub-hub.conf`, **hub node only** | Service Hub on 443 (hub on 127.0.0.1:8700) |
+| `public-files.conf` | `snippets/servicehub-files.conf` | public folder `/srv/public` (made by the installer, owned by the ssh user) at `https://<node>/files/`, with an automatic listing |
 
 They take the certificate from `snippets/servicehub-tls.conf`, the one file
 the installer writes per node (`NGINX_TLS_CERT` / `NGINX_TLS_KEY` in
