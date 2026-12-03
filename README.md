@@ -289,7 +289,9 @@ means that path on its public port). Slot count, bases and scheme are under
 
 **Links** are web interfaces that aren't hub services (a permanent app, the
 hub itself): `"links": {"wiki": {"node": "pi", "slot": 2}}` or
-`{"url": "https://…"}`. A link with a slot reserves it. Edit them under
+`{"url": "https://…"}`. A link with a slot reserves it. Names are unique;
+an optional `label` is shown instead and need not be (e.g. a `files` link on
+every node). Edit them under
 **Links** in the UI or with `PUT /api/links/{name}`.
 
 ## Public home page
@@ -357,7 +359,7 @@ removed while no service uses it.
 | `PUT /api/services/{name}` | create or replace a definition (JSON body as in `services`) |
 | `DELETE /api/services/{name}` | remove a definition (must be stopped) |
 | `PUT /api/nodes/{name}/gpus` `{"gpus": ["RTX 4090", …]}` | name a node's GPUs (see [GPU sharing](#gpu-sharing)) |
-| `PUT /api/links/{name}` `{"node", "slot"}` or `{"url"}`, `DELETE /api/links/{name}` | links shown on the home page (see [Port slots](#port-slots-and-templates)) |
+| `PUT /api/links/{name}` `{"node", "slot"}` or `{"url"}` (+ optional `label`, `description`), `DELETE /api/links/{name}` | links shown on the home page (see [Port slots](#port-slots-and-templates)) |
 | `GET /api/hub` | version and hub public key |
 | `GET /api/settings`, `PUT /api/settings` `{"unitPrefix": "svchub-", "slots": {"count": 20, "publicBase": 9000, "internalBase": 19000, "scheme": "https"}}` | hub settings |
 | `GET /api/auth` | `{passwordSet, loggedIn}` |

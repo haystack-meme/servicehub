@@ -960,6 +960,8 @@ func (h *Hub) apiPutLink(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("name must be lowercase letters, digits and dashes")
 	case c.Nodes[l.Node].Addr == "" && (l.Slot > 0 || strings.HasPrefix(l.URL, ":")):
 		err = fmt.Errorf("unknown node %q", l.Node)
+	case len(l.Label) > 64:
+		err = errors.New("label: at most 64 characters")
 	case l.Slot > 0 && l.URL != "":
 		err = errors.New("set a slot or a URL, not both")
 	case l.Slot == 0 && l.URL == "":

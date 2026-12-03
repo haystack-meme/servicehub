@@ -72,7 +72,8 @@ func (s Slots) validate() error {
 type Link struct {
 	Node        string `json:"node,omitempty"`
 	Slot        int    `json:"slot,omitempty"`
-	URL         string `json:"url,omitempty"` // when there is no slot
+	URL         string `json:"url,omitempty"`   // when there is no slot
+	Label       string `json:"label,omitempty"` // shown instead of the name; need not be unique
 	Description string `json:"description,omitempty"`
 }
 

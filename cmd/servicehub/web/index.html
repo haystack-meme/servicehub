@@ -258,6 +258,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
         <div><label>Name</label><input name="name" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="my-app"></div>
         <div><label>Node</label><select name="node"></select></div>
       </div>
+      <label>Label <small>optional; shown instead of the name, need not be unique</small></label><input name="label" maxlength="64">
       <label>Description <small>optional</small></label><input name="description">
       <div class="row2">
         <div><label>Port slot <small>if the proxy forwards it</small></label><select name="slot"></select></div>
@@ -385,7 +386,7 @@ function ifaces(n) {
   }
   for (const l of (state.links || []).filter(l => l.node === n.name && l.href)) {
     rows.push(`<div class="iface"><span class="sdot up" style="background:var(--accent)" title="permanent"></span>
-      <span class="nm" title="${esc(l.description || '')}">${esc(l.name)}</span>${l.publicPort ? `<span class="port">:${l.publicPort}</span>` : ''}
+      <span class="nm" title="${esc(l.description || '')}">${esc(l.label || l.name)}</span>${l.publicPort ? `<span class="port">:${l.publicPort}</span>` : ''}
       <a class="go" href="${esc(l.href)}" target="_blank" rel="noopener">Open ↗</a></div>`);
   }
   return rows.length ? `<div class="ifaces">${rows.join('')}</div>` : '';
@@ -394,7 +395,7 @@ function ifaces(n) {
 function renderLinks() {
   const el = $('#links');
   const ls = state.links || [];
-  el.innerHTML = ls.length ? ls.map(l => `<tr><td><div class="svc-name">${esc(l.name)}</div>${l.description ? `<div class="svc-desc">${esc(l.description)}</div>` : ''}</td>
+  el.innerHTML = ls.length ? ls.map(l => `<tr><td><div class="svc-name">${esc(l.label || l.name)}${l.label ? ` <span style="color:var(--muted);font-weight:400">${esc(l.name)}</span>` : ''}</div>${l.description ? `<div class="svc-desc">${esc(l.description)}</div>` : ''}</td>
     <td><span class="pill">${esc(l.node || '–')}</span></td>
     <td>${l.href ? `<a class="open" style="margin:0" href="${esc(l.href)}" target="_blank" rel="noopener">${esc(l.href)}</a>` : ''}${l.slot ? ` <span class="pill">slot ${l.slot}</span>` : ''}</td>
     <td><div class="actions"><button class="btn sm" data-link="${esc(l.name)}">Edit</button></div></td></tr>`).join('')
@@ -692,7 +693,7 @@ function openLink(name) {
   f.node.innerHTML = state.nodes.map(n => `<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
   f.name.value = name || ''; f.name.disabled = !!name;
   f.node.value = l.node || state.nodes[0]?.name || '';
-  f.description.value = l.description || ''; f.url.value = l.url || '';
+  f.description.value = l.description || ''; f.url.value = l.url || ''; f.label.value = l.label || '';
   f.slot.innerHTML = slotOptions(f.node.value, l.slot || 0, name ? 'link ' + name : null);
   f.node.onchange = () => { f.slot.innerHTML = slotOptions(f.node.value, 0, name ? 'link ' + name : null); };
   $('#linktitle').textContent = name ? `Edit link ${name}` : 'Add link';
@@ -706,7 +707,7 @@ $('#linkform').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const f = ev.target, name = f.name.value.trim();
   try {
-    await api('PUT', `/api/links/${name}`, { node: f.node.value, slot: +f.slot.value || undefined, url: f.url.value.trim() || undefined, description: f.description.value.trim() || undefined });
+    await api('PUT', `/api/links/${name}`, { node: f.node.value, slot: +f.slot.value || undefined, url: f.url.value.trim() || undefined, label: f.label.value.trim() || undefined, description: f.description.value.trim() || undefined });
     $('#linkdlg').close(); toast(`Link ${name} saved`); refresh();
   } catch (e) { $('#linkerr').textContent = e.message; }
 });
