@@ -273,12 +273,14 @@ check "slot taken on the same node rejected" test "$(code -X PUT $H/api/services
 check "same slot on another node is fine" test "$(code -X PUT $H/api/services/web2 -d '{"node":"node2","slot":3,"cmd":"sleep 600"}')" = 200
 check "link with a slot" test "$(code -X PUT $H/api/links/app -d '{"node":"node1","slot":2,"description":"permanent app"}')" = 200
 check "...reserves it" test "$(code -X PUT $H/api/services/web3 -d '{"node":"node1","slot":2,"cmd":"true"}')" = 400
-check "link with a URL" test "$(code -X PUT $H/api/links/docs -d '{"url":"https://example.com/docs"}')" = 200
+check "link with a URL and a label" test "$(code -X PUT $H/api/links/docs -d '{"url":"https://example.com/docs","label":"files"}')" = 200
+check "link label over 64 characters rejected" test "$(code -X PUT $H/api/links/long -d "{\"url\":\"https://example.com/\",\"label\":\"$(printf 'x%.0s' $(seq 65))\"}")" = 400
 check "link needs a slot or a URL" test "$(code -X PUT $H/api/links/bad -d '{"node":"node1"}')" = 400
 check "links listed with their address" test "$(api $H/api/state | jq_ "[(l['name'], l['href']) for l in d['links']]")" = "[('app', 'https://node1:9002/'), ('docs', 'https://example.com/docs')]"
 pub=$(curl -sk $H/api/state)
 check "public view lists services with links" test "$(echo "$pub" | jq_ "[s['link'] for s in d['services'] if s['name']=='web'][0]")" = "https://node1:9003/"
 check "...and links" test "$(echo "$pub" | jq_ "len(d['links'])")" = 2
+check "...with their labels" test "$(echo "$pub" | jq_ "[l.get('label') for l in d['links']]")" = "[None, 'files']"
 check "...but no commands, env, users or settings" test "$(echo "$pub" | jq_ "any(k in s for s in d['services'] for k in ('cmd','env','user','workdir','vars','ready')) or 'defaults' in d or 'unitPrefix' in d")" = False
 check "public view can't start services" test "$(curl -sk -o /dev/null -w '%{http_code}' -X POST $H/api/services/web/stop)" = 401
 check "settings: overlapping slot ranges rejected" test "$(code -X PUT $H/api/settings -d '{"unitPrefix":"svchub-","slots":{"count":20,"publicBase":9000,"internalBase":9010}}')" = 400
